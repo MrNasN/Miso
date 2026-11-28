@@ -1,0 +1,1193 @@
+#define COBJMACROS
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef _WIN32_WINNT
+#define _WIN32_WINNT 0x0A00
+#endif
+
+#include <windows.h>
+#include <initguid.h>
+#include <uiautomation.h>
+#include <wchar.h>
+#include <string.h>
+#include "miso.h"
+
+static const WCHAR CLASS_NAME[] = L"MisoDesktopOverlay";
+static const WCHAR SETTINGS_KEY[] = L"Software\\MisoDesktop";
+static const WCHAR SETTINGS_VALUE[] = L"WindowSettings";
+
+#define SETTINGS_MAGIC_V2 0x4D495332u
+#define SETTINGS_MAGIC_V3 0x4D495333u
+
+enum {
+    TIMER_ID = 1,
+    CMD_TOGGLE_REACTIONS = 10,
+    CMD_RESET_POSITION,
+    CMD_EXIT_MISO,
+    CMD_SIZE_SMALL,
+    CMD_SIZE_MEDIUM,
+    CMD_SIZE_LARGE,
+    CMD_TOGGLE_CHIPS,
+    CMD_TOGGLE_CAPS,
+    CMD_TOGGLE_KEYBOARD,
+    CMD_TOGGLE_MOUSE,
+    CMD_TOGGLE_LEFT_MOUSE,
+    CMD_TOGGLE_CURSOR,
+    CMD_TOGGLE_SOUND,
+    CMD_TOGGLE_AUTO_PW,
+    CMD_TOGGLE_MANUAL_PW,
+    CMD_PRIV_GLASSES,
+    CMD_PRIV_EYES,
+    CMD_TOGGLE_SHOW_NAME,
+    CMD_RENAME_CAT,
+    CMD_PET_MISO,
+    CMD_SPIN_MISO,
+    CMD_SLEEP_MISO,
+    CMD_SLEEP_BASE = 50,
+    CMD_EYE_BASE = 70,
+    CMD_COAT_BASE = 100
+};
+
+static const uint64_t SLEEP_DURATIONS[5] = { 20000, 60000, 120000, 300000, 0 };
+static const WCHAR *const SLEEP_LABELS[5] = {
+    L"20 seconds", L"1 minute", L"2 minutes", L"5 minutes", L"Never"
+};
+
+typedef struct {
+    int32_t x;
+    int32_t y;
+    int32_t size;
+} LegacySettings;
+
+typedef struct {
+    uint32_t magic;
+    int32_t x;
+    int32_t y;
+    int32_t size;
+    int32_t coat;
+    int32_t show_keyboard;
+    int32_t show_mouse;
+    int32_t left_mouse;
+    int32_t show_chips;
+    int32_t show_cap_letters;
+    int32_t follow_cursor;
+    int32_t sleep_idx;
+} SettingsV2;
+
+typedef struct {
+    uint32_t magic;
+    int32_t x;
+    int32_t y;
+    int32_t size;
+    int32_t coat;
+    int32_t eye_color;
+    int32_t show_keyboard;
+    int32_t show_mouse;
+    int32_t left_mouse;
+    int32_t show_chips;
+    int32_t show_cap_letters;
+    int32_t follow_cursor;
+    int32_t sleep_idx;
+    int32_t sound_enabled;
+    int32_t auto_password;
+    int32_t privacy_style;
+    int32_t show_name;
+    WCHAR cat_name[MISO_NAME_MAX];
+} Settings;
+
+typedef struct {
+    HDC dc;
+    HBITMAP bitmap;
+    HGDIOBJ previous;
+    uint32_t *pixels;
+    int width;
+    int height;
+} Surface;
+
+static struct {
+    HWND window;
+    Surface surface;
+    Settings settings;
+    MisoState state;
+    POINT drag_offset;
+    POINT press_pos;
+    HKL last_hkl;
+    int reactions;
+    int press_down;
+    int dragging;
+    int ready;
+    int timer_ms;
+    int rub_last_x;
+    int rub_dir;
+    int rub_flips;
+    uint64_t rub_window_ms;
+    HANDLE pw_thread;
+    HANDLE pw_wake_event;
+    volatile LONG pw_stopping;
+    volatile LONG pw_detected;
+} app;
+
+/* --- Dynamic DPI helpers for Windows 7/8/10/11 (32-bit and 64-bit) --- */
+static void enable_dpi_awareness(void) {
+    HMODULE u32 = GetModuleHandleW(L"user32.dll");
+    if (u32) {
+        typedef BOOL (WINAPI *FnSetDpiCtx)(HANDLE);
+        typedef BOOL (WINAPI *FnSetDpiOld)(void);
+        FnSetDpiCtx set_ctx = (FnSetDpiCtx)(void *)GetProcAddress(u32, "SetProcessDpiAwarenessContext");
+        if (set_ctx && set_ctx((HANDLE)(intptr_t)-4)) return;
+        FnSetDpiOld set_old = (FnSetDpiOld)(void *)GetProcAddress(u32, "SetProcessDPIAware");
+        if (set_old) set_old();
+    }
+}
+
+static UINT window_dpi(HWND window) {
+    HMODULE u32 = GetModuleHandleW(L"user32.dll");
+    if (u32) {
+        typedef UINT (WINAPI *FnGetDpi)(HWND);
+        FnGetDpi get_dpi = (FnGetDpi)(void *)GetProcAddress(u32, "GetDpiForWindow");
+        if (get_dpi) {
+            UINT d = get_dpi(window);
+            if (d) return d;
+        }
+    }
+    HDC dc = GetDC(NULL);
+    UINT dpi = dc ? (UINT)GetDeviceCaps(dc, LOGPIXELSX) : 96u;
+    if (dc) ReleaseDC(NULL, dc);
+    return dpi ? dpi : 96u;
+}
+
+static const WCHAR *cat_title(void) {
+    return app.settings.cat_name[0] ? app.settings.cat_name : L"Miso";
+}
+
+/* --- Settings persistence --- */
+static void apply_options_from_settings(void) {
+    MisoOptions *o = &app.state.opts;
+    o->coat = (app.settings.coat >= 0 && app.settings.coat < COAT_COUNT) ? app.settings.coat : COAT_TUXEDO;
+    o->eye_color = (app.settings.eye_color >= 0 && app.settings.eye_color < EYE_COUNT) ? app.settings.eye_color : EYE_DEFAULT;
+    o->show_keyboard = app.settings.show_keyboard != 0;
+    o->show_mouse = app.settings.show_mouse != 0;
+    o->left_mouse = app.settings.left_mouse != 0;
+    o->show_chips = app.settings.show_chips != 0;
+    o->show_cap_letters = app.settings.show_cap_letters != 0;
+    o->follow_cursor = app.settings.follow_cursor != 0;
+    o->sound_enabled = app.settings.sound_enabled != 0;
+    o->auto_password = app.settings.auto_password != 0;
+    o->privacy_style = (app.settings.privacy_style == PRIVACY_CLOSE_EYES) ? PRIVACY_CLOSE_EYES : PRIVACY_GLASSES;
+    o->show_name = app.settings.show_name != 0;
+    wcsncpy(o->cat_name, cat_title(), MISO_NAME_MAX - 1);
+    o->cat_name[MISO_NAME_MAX - 1] = 0;
+
+    int si = app.settings.sleep_idx;
+    if (si < 0 || si >= 5) si = 0;
+    o->sleep_ms = SLEEP_DURATIONS[si];
+
+    miso_sound_set_enabled(app.reactions && o->sound_enabled);
+}
+
+static void default_settings(void) {
+    memset(&app.settings, 0, sizeof(app.settings));
+    app.settings.magic = SETTINGS_MAGIC_V3;
+    app.settings.x = INT32_MIN;
+    app.settings.y = 0;
+    app.settings.size = CMD_SIZE_MEDIUM;
+    app.settings.coat = COAT_TUXEDO;
+    app.settings.eye_color = EYE_DEFAULT;
+    app.settings.show_keyboard = 1;
+    app.settings.show_mouse = 1;
+    app.settings.left_mouse = 1;
+    app.settings.show_chips = 1;
+    app.settings.show_cap_letters = 0;
+    app.settings.follow_cursor = 1;
+    app.settings.sleep_idx = 0;
+    app.settings.sound_enabled = 1;
+    app.settings.auto_password = 1;
+    app.settings.privacy_style = PRIVACY_GLASSES;
+    app.settings.show_name = 1;
+    wcscpy(app.settings.cat_name, L"Miso");
+}
+
+static void load_settings(void) {
+    default_settings();
+    Settings buf;
+    DWORD size = sizeof(buf);
+    LSTATUS status = RegGetValueW(HKEY_CURRENT_USER, SETTINGS_KEY, SETTINGS_VALUE, RRF_RT_REG_BINARY, NULL, &buf, &size);
+    if (status == ERROR_SUCCESS && size == sizeof(LegacySettings)) {
+        const LegacySettings *leg = (const LegacySettings *)&buf;
+        if (leg->size >= CMD_SIZE_SMALL && leg->size <= CMD_SIZE_LARGE) {
+            app.settings.x = leg->x;
+            app.settings.y = leg->y;
+            app.settings.size = leg->size;
+        }
+    } else if (status == ERROR_SUCCESS && size == sizeof(SettingsV2) && buf.magic == SETTINGS_MAGIC_V2) {
+        const SettingsV2 *v2 = (const SettingsV2 *)&buf;
+        if (v2->size >= CMD_SIZE_SMALL && v2->size <= CMD_SIZE_LARGE) {
+            app.settings.x = v2->x;
+            app.settings.y = v2->y;
+            app.settings.size = v2->size;
+            app.settings.coat = v2->coat;
+            app.settings.show_keyboard = v2->show_keyboard;
+            app.settings.show_mouse = v2->show_mouse;
+            app.settings.left_mouse = v2->left_mouse;
+            app.settings.show_chips = v2->show_chips;
+            app.settings.show_cap_letters = v2->show_cap_letters;
+            app.settings.follow_cursor = v2->follow_cursor;
+            app.settings.sleep_idx = v2->sleep_idx;
+        }
+    } else if (status == ERROR_SUCCESS && size == sizeof(Settings) && buf.magic == SETTINGS_MAGIC_V3) {
+        if (buf.size >= CMD_SIZE_SMALL && buf.size <= CMD_SIZE_LARGE) {
+            app.settings = buf;
+            app.settings.cat_name[MISO_NAME_MAX - 1] = 0;
+            if (!app.settings.cat_name[0]) wcscpy(app.settings.cat_name, L"Miso");
+        }
+    }
+    apply_options_from_settings();
+}
+
+static void save_settings(HWND window) {
+    RECT rect;
+    if (GetWindowRect(window, &rect)) {
+        app.settings.magic = SETTINGS_MAGIC_V3;
+        app.settings.x = rect.left;
+        app.settings.y = rect.top;
+        RegSetKeyValueW(HKEY_CURRENT_USER, SETTINGS_KEY, SETTINGS_VALUE, REG_BINARY, &app.settings, sizeof(app.settings));
+    }
+}
+
+/* --- Multi-language keyboard layout translation --- */
+static int is_special_non_char(unsigned scan, int extended) {
+    if (extended) {
+        switch (scan) {
+            case 0x1c: case 0x1d: case 0x38: case 0x5b: case 0x5c:
+            case 0x53: case 0x48: case 0x50: case 0x4b: case 0x4d:
+            case 0x47: case 0x4f: case 0x49: case 0x51: case 0x52:
+                return 1;
+            default:
+                return 0;
+        }
+    }
+    switch (scan) {
+        case 0x01: case 0x0e: case 0x0f: case 0x1c: case 0x1d:
+        case 0x2a: case 0x36: case 0x38: case 0x39: case 0x3a:
+            return 1;
+        default:
+            if ((scan >= 0x3b && scan <= 0x44) || scan == 0x57 || scan == 0x58) return 1;
+            return 0;
+    }
+}
+
+static int translate_key_to_label(unsigned vkey, unsigned scan, int extended, HKL hkl, int use_mods, wchar_t out[12]) {
+    out[0] = 0;
+    if (is_special_non_char(scan, extended)) return 0;
+    if (vkey == VK_PROCESSKEY || vkey == 0) {
+        vkey = MapVirtualKeyExW(scan, MAPVK_VSC_TO_VK_EX, hkl);
+    }
+    if (!vkey) return 0;
+
+    BYTE ks[256] = {0};
+    if (use_mods) {
+        if (GetAsyncKeyState(VK_SHIFT) & 0x8000) ks[VK_SHIFT] = 0x80;
+        if (GetKeyState(VK_CAPITAL) & 0x0001) ks[VK_CAPITAL] = 0x01;
+        /* Only include Ctrl+Alt when AltGr is active so Ctrl shortcuts still display the typed key. */
+        if ((GetAsyncKeyState(VK_RMENU) & 0x8000) && (GetAsyncKeyState(VK_CONTROL) & 0x8000)) {
+            ks[VK_CONTROL] = 0x80;
+            ks[VK_MENU] = 0x80;
+        }
+    }
+
+    WCHAR wbuf[8] = {0};
+    int rc = ToUnicodeEx(vkey, scan, ks, wbuf, 8, 0x04, hkl);
+    if (rc <= 0) return 0;
+
+    int pos = 0;
+    for (int i = 0; i < rc && pos < 10; ++i) {
+        WCHAR ch = wbuf[i];
+        if (ch >= 0x21 && ch != 0x7f) out[pos++] = ch;
+    }
+    out[pos] = 0;
+    if (pos == 0) return 0;
+
+    /* Uppercase Latin/Cyrillic/Greek letters for clean readability while leaving Arabic/CJK intact. */
+    CharUpperBuffW(out, (DWORD)pos);
+    return 1;
+}
+
+typedef struct {
+    HWND best_child;
+    DWORD root_tid;
+} HklEnumCtx;
+
+static BOOL CALLBACK find_input_child_cb(HWND child, LPARAM lp) {
+    HklEnumCtx *ctx = (HklEnumCtx *)lp;
+    WCHAR cls[64] = {0};
+    GetClassNameW(child, cls, 64);
+    if (wcscmp(cls, L"Windows.UI.Core.CoreWindow") == 0 ||
+        wcscmp(cls, L"InputSiteWindowClass") == 0) {
+        DWORD ctid = GetWindowThreadProcessId(child, NULL);
+        if (ctid && ctid != ctx->root_tid) {
+            ctx->best_child = child;
+            return FALSE;
+        }
+    }
+    return TRUE;
+}
+
+static HKL foreground_hkl(void) {
+    HWND fg = GetForegroundWindow();
+    if (!fg) {
+        HKL cur = GetKeyboardLayout(0);
+        return cur ? cur : app.last_hkl;
+    }
+
+    DWORD fg_tid = GetWindowThreadProcessId(fg, NULL);
+    DWORD target_tid = fg_tid;
+
+    GUITHREADINFO gti = {0};
+    gti.cbSize = sizeof(gti);
+    if (GetGUIThreadInfo(0, &gti)) {
+        HWND focus_hw = gti.hwndFocus ? gti.hwndFocus : (gti.hwndCaret ? gti.hwndCaret : gti.hwndActive);
+        if (focus_hw) {
+            DWORD ftid = GetWindowThreadProcessId(focus_hw, NULL);
+            if (ftid) target_tid = ftid;
+        }
+    }
+
+    /* Windows 11 UWP / Settings / Store host actual input thread inside child CoreWindow. */
+    if (target_tid == fg_tid) {
+        WCHAR cls[64] = {0};
+        GetClassNameW(fg, cls, 64);
+        if (wcscmp(cls, L"ApplicationFrameWindow") == 0 ||
+            wcscmp(cls, L"Notepad") == 0) {
+            HklEnumCtx ctx = { NULL, fg_tid };
+            EnumChildWindows(fg, find_input_child_cb, (LPARAM)&ctx);
+            if (ctx.best_child) {
+                DWORD ctid = GetWindowThreadProcessId(ctx.best_child, NULL);
+                if (ctid) target_tid = ctid;
+            }
+        }
+    }
+
+    HKL hkl = GetKeyboardLayout(target_tid);
+    if (!hkl) hkl = GetKeyboardLayout(fg_tid);
+    return hkl ? hkl : GetKeyboardLayout(0);
+}
+
+static void refresh_layout_labels(HKL hkl) {
+    if (hkl == app.last_hkl) return;
+    app.last_hkl = hkl;
+    const MisoKeyDef *kdefs = miso_key_defs();
+    for (int i = 0; i < MISO_KEY_COUNT; ++i) {
+        if (!kdefs[i].printable) continue;
+        UINT vk = MapVirtualKeyExW(kdefs[i].scan, MAPVK_VSC_TO_VK_EX, hkl);
+        wchar_t lbl[12];
+        if (translate_key_to_label(vk, kdefs[i].scan, kdefs[i].extended, hkl, 0, lbl)) {
+            miso_set_key_label(&app.state, i, lbl);
+        } else {
+            miso_set_key_label(&app.state, i, kdefs[i].label);
+        }
+    }
+}
+
+/* --- Background password field detection via Win32 + Windows UI Automation --- */
+static int contains_ci(const WCHAR *haystack, const WCHAR *needle) {
+    if (!haystack || !needle) return 0;
+    size_t nlen = wcslen(needle);
+    for (const WCHAR *p = haystack; *p; ++p) {
+        if (_wcsnicmp(p, needle, nlen) == 0) return 1;
+    }
+    return 0;
+}
+
+static int name_looks_like_password(const WCHAR *name) {
+    if (!name || !name[0]) return 0;
+    return contains_ci(name, L"password") || contains_ci(name, L"passcode") ||
+           contains_ci(name, L"passphrase") || contains_ci(name, L"pin code") ||
+           wcsstr(name, L"\x0643\x0644\x0645\x0629 \x0627\x0644\x0645\x0631\x0648\x0631") != NULL || /* كلمة المرور */
+           wcsstr(name, L"\x0643\x0644\x0645\x0629 \x0627\x0644\x0633\x0631") != NULL; /* كلمة السر */
+}
+
+static int is_shell_or_ime_window(const WCHAR *cls) {
+    return wcscmp(cls, L"Shell_TrayWnd") == 0 ||
+           wcscmp(cls, L"Shell_InputSwitchTopLevelWindow") == 0 ||
+           wcscmp(cls, L"Shell_InputSwitchDismissOverlayWindow") == 0 ||
+           wcscmp(cls, L"TaskListThumbnailWnd") == 0 ||
+           wcscmp(cls, L"Progman") == 0 ||
+           wcscmp(cls, L"WorkerW") == 0;
+}
+
+static int check_focused_password(IUIAutomation *uia, HWND fg, HWND focus_hw, const WCHAR *cls) {
+    if (!fg || fg == app.window || is_shell_or_ime_window(cls)) return 0;
+    if (wcscmp(cls, L"Credential Dialog Xaml Host") == 0) return 1;
+
+    if (focus_hw) {
+        WCHAR fcls[64] = {0};
+        GetClassNameW(focus_hw, fcls, 64);
+        if (contains_ci(fcls, L"Edit")) {
+            LONG_PTR style = GetWindowLongPtrW(focus_hw, GWL_STYLE);
+            if (style & ES_PASSWORD) return 1;
+            DWORD_PTR pw_char = 0;
+            if (SendMessageTimeoutW(focus_hw, EM_GETPASSWORDCHAR, 0, 0, SMTO_ABORTIFHUNG, 25, &pw_char) && pw_char != 0) {
+                return 1;
+            }
+        }
+    }
+
+    if (!uia) return 0;
+    IUIAutomationElement *el = NULL;
+    if (FAILED(IUIAutomation_GetFocusedElement(uia, &el)) || !el) return 0;
+
+    int detected = 0;
+    BOOL is_pw = FALSE;
+    if (SUCCEEDED(IUIAutomationElement_get_CurrentIsPassword(el, &is_pw)) && is_pw) {
+        detected = 1;
+    } else {
+        CONTROLTYPEID ct = 0;
+        if (SUCCEEDED(IUIAutomationElement_get_CurrentControlType(el, &ct)) && ct == UIA_EditControlTypeId) {
+            BSTR bname = NULL;
+            if (SUCCEEDED(IUIAutomationElement_get_CurrentName(el, &bname)) && bname) {
+                if (name_looks_like_password(bname)) detected = 1;
+                SysFreeString(bname);
+            }
+        }
+    }
+    IUIAutomationElement_Release(el);
+    return detected;
+}
+
+static DWORD WINAPI password_thread_proc(LPVOID param) {
+    (void)param;
+    /* STA matches standard UIA clients and avoids MTA COM contention with XAML/TextInputHost. */
+    HRESULT hr = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
+    IUIAutomation *uia = NULL;
+    if (SUCCEEDED(hr)) {
+        if (FAILED(CoCreateInstance(&CLSID_CUIAutomation, NULL, CLSCTX_INPROC_SERVER,
+                                    &IID_IUIAutomation, (void **)&uia))) {
+            uia = NULL;
+        }
+    }
+
+    HWND last_fg = NULL;
+    HWND last_focus = NULL;
+    uint64_t last_uia_ms = 0;
+    int last_det = 0;
+
+    while (!app.pw_stopping) {
+        DWORD wr = WaitForSingleObject(app.pw_wake_event, 350);
+        if (app.pw_stopping) break;
+
+        HWND fg = GetForegroundWindow();
+        HWND focus_hw = NULL;
+        WCHAR cls[64] = {0};
+        if (fg && fg != app.window) {
+            GetClassNameW(fg, cls, 64);
+            DWORD tid = GetWindowThreadProcessId(fg, NULL);
+            GUITHREADINFO gti = {0};
+            gti.cbSize = sizeof(gti);
+            if (tid && GetGUIThreadInfo(tid, &gti)) focus_hw = gti.hwndFocus;
+        }
+
+        uint64_t now = GetTickCount64();
+        int focus_changed = (fg != last_fg || focus_hw != last_focus);
+        int user_woke = (wr == WAIT_OBJECT_0) && (now - last_uia_ms >= 220);
+
+        if (focus_changed || user_woke) {
+            last_fg = fg;
+            last_focus = focus_hw;
+            last_uia_ms = now;
+            if (app.settings.auto_password) {
+                last_det = check_focused_password(uia, fg, focus_hw, cls);
+            } else {
+                last_det = 0;
+            }
+            InterlockedExchange(&app.pw_detected, last_det);
+        }
+    }
+
+    if (uia) IUIAutomation_Release(uia);
+    if (SUCCEEDED(hr)) CoUninitialize();
+    return 0;
+}
+
+/* --- Window positioning, surface, and rendering --- */
+static int clamp_int(int value, int lower, int upper) {
+    if (upper < lower || value < lower) return lower;
+    return value > upper ? upper : value;
+}
+
+static RECT work_area(HMONITOR monitor) {
+    MONITORINFO info = {0};
+    info.cbSize = sizeof(info);
+    if (GetMonitorInfoW(monitor, &info)) return info.rcWork;
+    RECT rect = { 0, 0, 1024, 768 };
+    SystemParametersInfoW(SPI_GETWORKAREA, 0, &rect, 0);
+    return rect;
+}
+
+static void move_pet(HWND window, int x, int y, RECT area) {
+    x = clamp_int(x, area.left, area.right - app.surface.width);
+    y = clamp_int(y, area.top, area.bottom - app.surface.height);
+    SetWindowPos(window, HWND_TOPMOST, x, y, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+}
+
+static void release_surface(Surface *surface) {
+    if (surface->previous) SelectObject(surface->dc, surface->previous);
+    if (surface->bitmap) DeleteObject(surface->bitmap);
+    if (surface->dc) DeleteDC(surface->dc);
+    *surface = (Surface){0};
+}
+
+static int size_surface(HWND window) {
+    static const int sizes[] = { 240, MISO_WIDTH, 420 };
+    UINT dpi = window_dpi(window);
+    int width = clamp_int(sizes[app.settings.size - CMD_SIZE_SMALL] * (int)dpi / 96, 180, 900);
+    int height = (width * MISO_HEIGHT + MISO_WIDTH / 2) / MISO_WIDTH;
+    if (app.surface.width == width && app.surface.height == height) return 1;
+
+    Surface surface = {0};
+    surface.dc = CreateCompatibleDC(NULL);
+    if (!surface.dc) return 0;
+    BITMAPINFO info = {0};
+    info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    info.bmiHeader.biWidth = width;
+    info.bmiHeader.biHeight = -height;
+    info.bmiHeader.biPlanes = 1;
+    info.bmiHeader.biBitCount = 32;
+    info.bmiHeader.biCompression = BI_RGB;
+    void *pixels = NULL;
+    surface.bitmap = CreateDIBSection(surface.dc, &info, DIB_RGB_COLORS, &pixels, NULL, 0);
+    if (!surface.bitmap || !pixels) {
+        release_surface(&surface);
+        return 0;
+    }
+    surface.previous = SelectObject(surface.dc, surface.bitmap);
+    if (!surface.previous) {
+        release_surface(&surface);
+        return 0;
+    }
+    surface.pixels = pixels;
+    surface.width = width;
+    surface.height = height;
+    release_surface(&app.surface);
+    app.surface = surface;
+    return 1;
+}
+
+static void update_cursor_tracking(HWND window, uint64_t now) {
+    POINT cursor;
+    RECT rect;
+    if (!GetCursorPos(&cursor) || !GetWindowRect(window, &rect)) return;
+    int w = rect.right - rect.left;
+    int h = rect.bottom - rect.top;
+    if (w <= 0 || h <= 0) return;
+
+    float nx = ((float)(cursor.x - rect.left) / (float)w) * 2.0f - 1.0f;
+    float ny = ((float)(cursor.y - rect.top)  / (float)h) * 2.0f - 1.0f;
+    miso_pointer(&app.state, now, 1, nx, ny);
+
+    if (!app.dragging && nx > -0.35f && nx < 0.40f && ny > -0.62f && ny < 0.08f) {
+        int dx = cursor.x - app.rub_last_x;
+        if (dx > 4 || dx < -4) {
+            int dir = dx > 0 ? 1 : -1;
+            app.rub_last_x = cursor.x;
+            if (now - app.rub_window_ms > 1200) {
+                app.rub_flips = 0;
+                app.rub_window_ms = now;
+                app.rub_dir = dir;
+            } else if (dir != app.rub_dir) {
+                app.rub_dir = dir;
+                app.rub_flips++;
+                app.rub_window_ms = now;
+                if (app.rub_flips >= 3) {
+                    miso_pet_pulse(&app.state, now, nx > 0.0f ? 1 : -1, 1600);
+                }
+            }
+        }
+    } else {
+        app.rub_last_x = cursor.x;
+        app.rub_flips = 0;
+    }
+}
+
+static int draw_frame(HWND window) {
+    uint64_t now = GetTickCount64();
+    refresh_layout_labels(foreground_hkl());
+    int pw = (int)InterlockedCompareExchange(&app.pw_detected, 0, 0);
+    miso_set_password_detected(&app.state, pw, now);
+    update_cursor_tracking(window, now);
+    miso_step(&app.state, now);
+    miso_render_scene(app.surface.pixels, app.surface.width, app.surface.height, &app.state, now);
+
+    SIZE size = { app.surface.width, app.surface.height };
+    POINT source = {0, 0};
+    BLENDFUNCTION blend = { AC_SRC_OVER, 0, 255, AC_SRC_ALPHA };
+    BOOL drawn = UpdateLayeredWindow(window, NULL, NULL, &size, app.surface.dc, &source, 0, &blend, ULW_ALPHA);
+
+    int next_ms = miso_recommended_interval_ms(&app.state, now);
+    if (next_ms != app.timer_ms) {
+        app.timer_ms = next_ms;
+        SetTimer(window, TIMER_ID, (UINT)next_ms, NULL);
+    }
+    return drawn;
+}
+
+static int use_reactions(HWND window, int enable) {
+    HWND target = enable ? window : NULL;
+    DWORD flags = enable ? RIDEV_INPUTSINK : RIDEV_REMOVE;
+    RAWINPUTDEVICE devices[] = {{1, 2, flags, target}, {1, 6, flags, target}};
+    if (!RegisterRawInputDevices(devices, 2, sizeof(devices[0]))) return 0;
+    app.reactions = enable;
+    miso_reset(&app.state, GetTickCount64());
+    app.last_hkl = NULL;
+    refresh_layout_labels(foreground_hkl());
+    miso_sound_set_enabled(app.reactions && app.settings.sound_enabled);
+    return 1;
+}
+
+static void read_input(HRAWINPUT handle) {
+    RAWINPUT input;
+    UINT size = sizeof(input);
+    UINT read = GetRawInputData(handle, RID_INPUT, &input, &size, sizeof(RAWINPUTHEADER));
+    if (read == (UINT)-1 || read < sizeof(input.header)) return;
+    uint64_t now = GetTickCount64();
+
+    if (input.header.dwType == RIM_TYPEKEYBOARD && read >= sizeof(input.header) + sizeof(RAWKEYBOARD)) {
+        RAWKEYBOARD key = input.data.keyboard;
+        if (key.MakeCode != 0xff && key.VKey != 0xff && !(key.Flags & RI_KEY_E1)) {
+            int down = !(key.Flags & RI_KEY_BREAK);
+            int ext = (key.Flags & RI_KEY_E0) != 0;
+            wchar_t typed_lbl[12] = {0};
+            HKL hkl = foreground_hkl();
+            refresh_layout_labels(hkl);
+            if (down) {
+                translate_key_to_label(key.VKey, key.MakeCode, ext, hkl, 1, typed_lbl);
+                /* Only trigger password UIA recheck on navigation/Tab/Enter or printable keys, never Shift/Alt/Win. */
+                if (!is_special_non_char(key.MakeCode, ext) ||
+                    key.VKey == VK_TAB || key.VKey == VK_RETURN) {
+                    if (app.pw_wake_event) SetEvent(app.pw_wake_event);
+                }
+            }
+            miso_key(&app.state, now, key.MakeCode, ext, down, key.VKey, typed_lbl);
+        }
+    } else if (input.header.dwType == RIM_TYPEMOUSE && read >= sizeof(input.header) + sizeof(RAWMOUSE)) {
+        RAWMOUSE mouse = input.data.mouse;
+        int dx = (mouse.usFlags & MOUSE_MOVE_ABSOLUTE) ? 0 : mouse.lLastX;
+        int dy = (mouse.usFlags & MOUSE_MOVE_ABSOLUTE) ? 0 : mouse.lLastY;
+        WORD btn = mouse.usButtonFlags;
+        int down_mask = ((btn & RI_MOUSE_LEFT_BUTTON_DOWN) != 0) |
+                        (((btn & RI_MOUSE_RIGHT_BUTTON_DOWN) != 0) << 1) |
+                        (((btn & RI_MOUSE_MIDDLE_BUTTON_DOWN) != 0) << 2);
+        int up_mask = ((btn & RI_MOUSE_LEFT_BUTTON_UP) != 0) |
+                      (((btn & RI_MOUSE_RIGHT_BUTTON_UP) != 0) << 1) |
+                      (((btn & RI_MOUSE_MIDDLE_BUTTON_UP) != 0) << 2);
+        int wheel = (btn & RI_MOUSE_WHEEL) ? (int)(int16_t)mouse.usButtonData : 0;
+        if (down_mask & 1) {
+            if (app.pw_wake_event) SetEvent(app.pw_wake_event);
+        }
+        if (dx || dy || down_mask || up_mask || wheel) {
+            miso_mouse(&app.state, now, dx, dy, down_mask, up_mask, wheel);
+        }
+    }
+}
+
+/* --- In-memory modal Rename Dialog --- */
+enum { ID_RENAME_EDIT = 101, ID_RENAME_RESET = 102 };
+
+static INT_PTR CALLBACK rename_dlg_proc(HWND dlg, UINT msg, WPARAM wparam, LPARAM lparam) {
+    (void)lparam;
+    switch (msg) {
+        case WM_INITDIALOG: {
+            SetDlgItemTextW(dlg, ID_RENAME_EDIT, cat_title());
+            SendDlgItemMessageW(dlg, ID_RENAME_EDIT, EM_LIMITTEXT, MISO_NAME_MAX - 1, 0);
+            SendDlgItemMessageW(dlg, ID_RENAME_EDIT, EM_SETSEL, 0, -1);
+            return TRUE;
+        }
+        case WM_COMMAND:
+            if (LOWORD(wparam) == IDOK) {
+                WCHAR buf[MISO_NAME_MAX] = {0};
+                GetDlgItemTextW(dlg, ID_RENAME_EDIT, buf, MISO_NAME_MAX);
+                /* Trim leading & trailing spaces */
+                WCHAR *s = buf;
+                while (*s == L' ' || *s == L'\t') s++;
+                size_t len = wcslen(s);
+                while (len > 0 && (s[len - 1] == L' ' || s[len - 1] == L'\t')) s[--len] = 0;
+                if (len > 0) {
+                    wcsncpy(app.settings.cat_name, s, MISO_NAME_MAX - 1);
+                    app.settings.cat_name[MISO_NAME_MAX - 1] = 0;
+                } else {
+                    wcscpy(app.settings.cat_name, L"Miso");
+                }
+                EndDialog(dlg, IDOK);
+                return TRUE;
+            }
+            if (LOWORD(wparam) == ID_RENAME_RESET) {
+                SetDlgItemTextW(dlg, ID_RENAME_EDIT, L"Miso");
+                return TRUE;
+            }
+            if (LOWORD(wparam) == IDCANCEL) {
+                EndDialog(dlg, IDCANCEL);
+                return TRUE;
+            }
+            break;
+    }
+    return FALSE;
+}
+
+static void push_word(BYTE **p, WORD v) {
+    memcpy(*p, &v, sizeof(v));
+    *p += sizeof(v);
+}
+
+static void push_dword(BYTE **p, DWORD v) {
+    memcpy(*p, &v, sizeof(v));
+    *p += sizeof(v);
+}
+
+static void align_dword(BYTE **p, const BYTE *base) {
+    while (((*p - base) & 3) != 0) *(*p)++ = 0;
+}
+
+static void push_wstr(BYTE **p, const WCHAR *s) {
+    size_t bytes = (wcslen(s) + 1) * sizeof(WCHAR);
+    memcpy(*p, s, bytes);
+    *p += bytes;
+}
+
+static void add_dlg_item(BYTE **p, const BYTE *base, DWORD style, short x, short y, short cx, short cy,
+                         WORD id, WORD cls_atom, const WCHAR *text) {
+    align_dword(p, base);
+    push_dword(p, style | WS_CHILD | WS_VISIBLE);
+    push_dword(p, 0);
+    push_word(p, (WORD)x);
+    push_word(p, (WORD)y);
+    push_word(p, (WORD)cx);
+    push_word(p, (WORD)cy);
+    push_word(p, id);
+    push_word(p, 0xFFFF);
+    push_word(p, cls_atom);
+    push_wstr(p, text);
+    push_word(p, 0);
+}
+
+static void open_rename_dialog(HWND owner) {
+    BYTE buf[1024];
+    memset(buf, 0, sizeof(buf));
+    BYTE *p = buf;
+
+    /* DLGTEMPLATE */
+    push_dword(&p, WS_POPUP | WS_CAPTION | WS_SYSMENU | DS_MODALFRAME | DS_CENTER | DS_SETFONT);
+    push_dword(&p, 0);
+    push_word(&p, 5); /* 5 child items */
+    push_word(&p, 0); push_word(&p, 0);
+    push_word(&p, 200); push_word(&p, 74);
+    push_word(&p, 0); /* menu */
+    push_word(&p, 0); /* class */
+    push_wstr(&p, L"Rename Cat");
+    push_word(&p, 9);
+    push_wstr(&p, L"Segoe UI");
+
+    add_dlg_item(&p, buf, SS_LEFT, 10, 10, 180, 12, 200, 0x0082, L"Choose a custom name for your cat:");
+    add_dlg_item(&p, buf, ES_AUTOHSCROLL | WS_BORDER | WS_TABSTOP, 10, 25, 180, 14, ID_RENAME_EDIT, 0x0081, L"");
+    add_dlg_item(&p, buf, BS_DEFPUSHBUTTON | WS_TABSTOP, 10, 48, 54, 15, IDOK, 0x0080, L"Save");
+    add_dlg_item(&p, buf, BS_PUSHBUTTON | WS_TABSTOP, 73, 48, 54, 15, ID_RENAME_RESET, 0x0080, L"Reset");
+    add_dlg_item(&p, buf, BS_PUSHBUTTON | WS_TABSTOP, 136, 48, 54, 15, IDCANCEL, 0x0080, L"Cancel");
+
+    if (DialogBoxIndirectParamW(GetModuleHandleW(NULL), (LPCDLGTEMPLATEW)buf, owner, rename_dlg_proc, 0) == IDOK) {
+        apply_options_from_settings();
+        SetWindowTextW(owner, cat_title());
+        draw_frame(owner);
+        save_settings(owner);
+    }
+}
+
+/* --- Window positioning & menu --- */
+static void reset_position(HWND window) {
+    HMONITOR monitor = MonitorFromPoint((POINT){0, 0}, MONITOR_DEFAULTTOPRIMARY);
+    RECT area = work_area(monitor);
+    move_pet(window, area.right - app.surface.width - 12, area.bottom - app.surface.height + 2, area);
+}
+
+static void fit_position(HWND window, int anchor_right) {
+    RECT location;
+    if (!GetWindowRect(window, &location)) return;
+    RECT area = work_area(MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST));
+    int x = anchor_right ? location.right - app.surface.width : location.left;
+    int y = anchor_right ? location.bottom - app.surface.height : location.top;
+    move_pet(window, x, y, area);
+}
+
+static void open_menu(HWND window) {
+    POINT cursor;
+    if (!GetCursorPos(&cursor)) return;
+    HMENU menu = CreatePopupMenu();
+    HMENU coats = CreatePopupMenu();
+    HMENU eyes = CreatePopupMenu();
+    HMENU privacy = CreatePopupMenu();
+    HMENU sizes = CreatePopupMenu();
+    HMENU sleeps = CreatePopupMenu();
+    if (!menu || !coats || !eyes || !privacy || !sizes || !sleeps) {
+        if (menu) DestroyMenu(menu);
+        if (coats) DestroyMenu(coats);
+        if (eyes) DestroyMenu(eyes);
+        if (privacy) DestroyMenu(privacy);
+        if (sizes) DestroyMenu(sizes);
+        if (sleeps) DestroyMenu(sleeps);
+        return;
+    }
+
+    AppendMenuW(menu, MF_STRING | (app.reactions ? MF_CHECKED : 0), CMD_TOGGLE_REACTIONS, L"React to keyboard and mouse");
+    AppendMenuW(menu, MF_STRING | (app.settings.sound_enabled ? MF_CHECKED : 0), CMD_TOGGLE_SOUND, L"Mechanical keyboard sounds");
+    AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
+
+    for (int i = 0; i < COAT_COUNT; ++i) {
+        if (i == 15) AppendMenuW(coats, MF_SEPARATOR, 0, NULL);
+        AppendMenuW(coats, MF_STRING | (app.settings.coat == i ? MF_CHECKED : 0),
+                    (uintptr_t)(CMD_COAT_BASE + i), miso_coat_name(i));
+    }
+    if (!AppendMenuW(menu, MF_POPUP, (uintptr_t)coats, L"Coat color")) DestroyMenu(coats);
+
+    for (int i = 0; i < EYE_COUNT; ++i) {
+        if (i == 1) AppendMenuW(eyes, MF_SEPARATOR, 0, NULL);
+        AppendMenuW(eyes, MF_STRING | (app.settings.eye_color == i ? MF_CHECKED : 0),
+                    (uintptr_t)(CMD_EYE_BASE + i), miso_eye_name(i));
+    }
+    if (!AppendMenuW(menu, MF_POPUP, (uintptr_t)eyes, L"Eye color")) DestroyMenu(eyes);
+
+    AppendMenuW(privacy, MF_STRING | (app.settings.auto_password ? MF_CHECKED : 0), CMD_TOGGLE_AUTO_PW, L"Auto-detect password fields");
+    AppendMenuW(privacy, MF_STRING | (app.state.opts.manual_privacy ? MF_CHECKED : 0), CMD_TOGGLE_MANUAL_PW, L"Privacy mode now");
+    AppendMenuW(privacy, MF_SEPARATOR, 0, NULL);
+    AppendMenuW(privacy, MF_STRING | (app.settings.privacy_style == PRIVACY_GLASSES ? MF_CHECKED : 0), CMD_PRIV_GLASSES, L"Put on black sunglasses");
+    AppendMenuW(privacy, MF_STRING | (app.settings.privacy_style == PRIVACY_CLOSE_EYES ? MF_CHECKED : 0), CMD_PRIV_EYES, L"Close eyes");
+    if (!AppendMenuW(menu, MF_POPUP, (uintptr_t)privacy, L"Password privacy")) DestroyMenu(privacy);
+
+    AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
+    AppendMenuW(menu, MF_STRING | (app.settings.show_chips ? MF_CHECKED : 0), CMD_TOGGLE_CHIPS, L"Show key popups");
+    AppendMenuW(menu, MF_STRING | (app.settings.show_cap_letters ? MF_CHECKED : 0), CMD_TOGGLE_CAPS, L"Show keycap letters");
+    AppendMenuW(menu, MF_STRING | (app.settings.show_name ? MF_CHECKED : 0), CMD_TOGGLE_SHOW_NAME, L"Show cat name tag");
+    AppendMenuW(menu, MF_STRING | (app.settings.show_keyboard ? MF_CHECKED : 0), CMD_TOGGLE_KEYBOARD, L"Show keyboard");
+    AppendMenuW(menu, MF_STRING | (app.settings.show_mouse ? MF_CHECKED : 0), CMD_TOGGLE_MOUSE, L"Show mouse");
+    AppendMenuW(menu, MF_STRING | (app.settings.left_mouse ? MF_CHECKED : 0), CMD_TOGGLE_LEFT_MOUSE, L"Mouse on left side");
+    AppendMenuW(menu, MF_STRING | (app.settings.follow_cursor ? MF_CHECKED : 0), CMD_TOGGLE_CURSOR, L"Follow cursor everywhere");
+
+    for (int i = 0; i < 5; ++i) {
+        AppendMenuW(sleeps, MF_STRING | (app.settings.sleep_idx == i ? MF_CHECKED : 0),
+                    (uintptr_t)(CMD_SLEEP_BASE + i), SLEEP_LABELS[i]);
+    }
+    if (!AppendMenuW(menu, MF_POPUP, (uintptr_t)sleeps, L"Sleep after")) DestroyMenu(sleeps);
+
+    AppendMenuW(sizes, MF_STRING | (app.settings.size == CMD_SIZE_SMALL ? MF_CHECKED : 0), CMD_SIZE_SMALL, L"Small");
+    AppendMenuW(sizes, MF_STRING | (app.settings.size == CMD_SIZE_MEDIUM ? MF_CHECKED : 0), CMD_SIZE_MEDIUM, L"Medium");
+    AppendMenuW(sizes, MF_STRING | (app.settings.size == CMD_SIZE_LARGE ? MF_CHECKED : 0), CMD_SIZE_LARGE, L"Large");
+    if (!AppendMenuW(menu, MF_POPUP, (uintptr_t)sizes, L"Size")) DestroyMenu(sizes);
+
+    WCHAR pet_lbl[48], ren_lbl[48], quit_lbl[48];
+    swprintf(pet_lbl, 48, L"Pet %.31ls", cat_title());
+    swprintf(ren_lbl, 48, L"Rename (%.24ls)...", cat_title());
+    swprintf(quit_lbl, 48, L"Quit %.31ls", cat_title());
+
+    AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
+    AppendMenuW(menu, MF_STRING, CMD_PET_MISO, pet_lbl);
+    AppendMenuW(menu, MF_STRING, CMD_RENAME_CAT, ren_lbl);
+    AppendMenuW(menu, MF_STRING, CMD_SPIN_MISO, L"Spin around");
+    AppendMenuW(menu, MF_STRING, CMD_SLEEP_MISO, L"Take a nap");
+    AppendMenuW(menu, MF_STRING, CMD_RESET_POSITION, L"Reset position");
+    AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
+    AppendMenuW(menu, MF_STRING, CMD_EXIT_MISO, quit_lbl);
+
+    HWND previous = GetForegroundWindow();
+    SetForegroundWindow(window);
+    UINT selected = (UINT)TrackPopupMenu(menu, TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_NONOTIFY, cursor.x, cursor.y, 0, window, NULL);
+    PostMessageW(window, 0, 0, 0);
+    DestroyMenu(menu);
+    if (previous && previous != window && GetForegroundWindow() == window) SetForegroundWindow(previous);
+
+    if (selected == CMD_EXIT_MISO) {
+        DestroyWindow(window);
+    } else if (selected == CMD_RESET_POSITION) {
+        reset_position(window);
+        save_settings(window);
+    } else if (selected == CMD_TOGGLE_REACTIONS) {
+        if (!use_reactions(window, !app.reactions)) {
+            MessageBoxW(window, L"Windows could not change input monitoring.", cat_title(), MB_OK | MB_ICONERROR);
+        } else {
+            apply_options_from_settings();
+        }
+    } else if (selected >= CMD_SIZE_SMALL && selected <= CMD_SIZE_LARGE) {
+        int previous_size = app.settings.size;
+        app.settings.size = (int)selected;
+        if (!size_surface(window)) {
+            app.settings.size = previous_size;
+            return;
+        }
+        fit_position(window, 1);
+        draw_frame(window);
+        save_settings(window);
+    } else if (selected >= CMD_COAT_BASE && selected < CMD_COAT_BASE + COAT_COUNT) {
+        app.settings.coat = (int)(selected - CMD_COAT_BASE);
+        apply_options_from_settings();
+        draw_frame(window);
+        save_settings(window);
+    } else if (selected >= CMD_EYE_BASE && selected < CMD_EYE_BASE + EYE_COUNT) {
+        app.settings.eye_color = (int)(selected - CMD_EYE_BASE);
+        apply_options_from_settings();
+        draw_frame(window);
+        save_settings(window);
+    } else if (selected >= CMD_SLEEP_BASE && selected < CMD_SLEEP_BASE + 5) {
+        app.settings.sleep_idx = (int)(selected - CMD_SLEEP_BASE);
+        apply_options_from_settings();
+        save_settings(window);
+    } else if (selected == CMD_TOGGLE_SOUND) {
+        app.settings.sound_enabled = !app.settings.sound_enabled;
+        apply_options_from_settings();
+        save_settings(window);
+    } else if (selected == CMD_TOGGLE_AUTO_PW) {
+        app.settings.auto_password = !app.settings.auto_password;
+        apply_options_from_settings();
+        draw_frame(window);
+        save_settings(window);
+    } else if (selected == CMD_TOGGLE_MANUAL_PW) {
+        app.state.opts.manual_privacy = !app.state.opts.manual_privacy;
+        miso_set_password_detected(&app.state, app.state.password_detected, GetTickCount64());
+        draw_frame(window);
+    } else if (selected == CMD_PRIV_GLASSES) {
+        app.settings.privacy_style = PRIVACY_GLASSES;
+        apply_options_from_settings();
+        draw_frame(window);
+        save_settings(window);
+    } else if (selected == CMD_PRIV_EYES) {
+        app.settings.privacy_style = PRIVACY_CLOSE_EYES;
+        apply_options_from_settings();
+        draw_frame(window);
+        save_settings(window);
+    } else if (selected == CMD_TOGGLE_SHOW_NAME) {
+        app.settings.show_name = !app.settings.show_name;
+        apply_options_from_settings();
+        draw_frame(window);
+        save_settings(window);
+    } else if (selected == CMD_RENAME_CAT) {
+        open_rename_dialog(window);
+    } else if (selected == CMD_TOGGLE_CHIPS) {
+        app.settings.show_chips = !app.settings.show_chips;
+        apply_options_from_settings();
+        save_settings(window);
+    } else if (selected == CMD_TOGGLE_CAPS) {
+        app.settings.show_cap_letters = !app.settings.show_cap_letters;
+        apply_options_from_settings();
+        draw_frame(window);
+        save_settings(window);
+    } else if (selected == CMD_TOGGLE_KEYBOARD) {
+        app.settings.show_keyboard = !app.settings.show_keyboard;
+        apply_options_from_settings();
+        draw_frame(window);
+        save_settings(window);
+    } else if (selected == CMD_TOGGLE_MOUSE) {
+        app.settings.show_mouse = !app.settings.show_mouse;
+        apply_options_from_settings();
+        draw_frame(window);
+        save_settings(window);
+    } else if (selected == CMD_TOGGLE_LEFT_MOUSE) {
+        app.settings.left_mouse = !app.settings.left_mouse;
+        apply_options_from_settings();
+        draw_frame(window);
+        save_settings(window);
+    } else if (selected == CMD_TOGGLE_CURSOR) {
+        app.settings.follow_cursor = !app.settings.follow_cursor;
+        apply_options_from_settings();
+        save_settings(window);
+    } else if (selected == CMD_PET_MISO) {
+        miso_pet_pulse(&app.state, GetTickCount64(), -1, 2800);
+        draw_frame(window);
+    } else if (selected == CMD_SPIN_MISO) {
+        miso_trigger_spin(&app.state);
+        draw_frame(window);
+    } else if (selected == CMD_SLEEP_MISO) {
+        miso_trigger_sleep(&app.state, GetTickCount64());
+        draw_frame(window);
+    }
+}
+
+static LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lparam) {
+    POINT cursor;
+    RECT rect;
+    switch (message) {
+        case WM_MOUSEACTIVATE:
+            return MA_NOACTIVATE;
+        case WM_INPUT:
+            if (app.reactions) read_input((HRAWINPUT)lparam);
+            return DefWindowProcW(window, message, wparam, lparam);
+        case WM_TIMER:
+            if (wparam == TIMER_ID && app.ready) draw_frame(window);
+            return 0;
+        case WM_LBUTTONDOWN:
+            if (GetCursorPos(&cursor) && GetWindowRect(window, &rect)) {
+                app.press_down = 1;
+                app.dragging = 0;
+                app.press_pos = cursor;
+                app.drag_offset = (POINT){ cursor.x - rect.left, cursor.y - rect.top };
+                SetCapture(window);
+            }
+            return 0;
+        case WM_MOUSEMOVE:
+            if (app.press_down && GetCursorPos(&cursor)) {
+                if (!(wparam & MK_LBUTTON)) {
+                    if (GetCapture() == window) ReleaseCapture();
+                    app.press_down = 0;
+                    if (app.dragging) {
+                        app.dragging = 0;
+                        save_settings(window);
+                    }
+                } else {
+                    if (!app.dragging) {
+                        int dx = cursor.x - app.press_pos.x;
+                        int dy = cursor.y - app.press_pos.y;
+                        if (dx * dx + dy * dy > 16) app.dragging = 1;
+                    }
+                    if (app.dragging) {
+                        RECT area = work_area(MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST));
+                        move_pet(window, cursor.x - app.drag_offset.x, cursor.y - app.drag_offset.y, area);
+                    }
+                }
+            }
+            return 0;
+        case WM_LBUTTONUP:
+            if (app.press_down) {
+                int was_drag = app.dragging;
+                app.press_down = 0;
+                app.dragging = 0;
+                if (GetCapture() == window) ReleaseCapture();
+                if (was_drag) {
+                    save_settings(window);
+                } else if (GetCursorPos(&cursor) && GetWindowRect(window, &rect)) {
+                    int mid = (rect.left + rect.right) / 2;
+                    miso_pet_pulse(&app.state, GetTickCount64(), cursor.x > mid ? 1 : -1, 2600);
+                }
+            }
+            return 0;
+        case WM_CAPTURECHANGED:
+            if (app.press_down || app.dragging) {
+                int was_drag = app.dragging;
+                app.press_down = 0;
+                app.dragging = 0;
+                if (was_drag) save_settings(window);
+            }
+            return 0;
+        case WM_RBUTTONUP:
+            if (!app.dragging && app.ready) open_menu(window);
+            return 0;
+        case WM_DPICHANGED:
+            if (app.ready && size_surface(window)) {
+                const RECT *suggested = (const RECT *)lparam;
+                RECT area = work_area(MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST));
+                move_pet(window, suggested->left, suggested->top, area);
+                if (app.dragging && GetCursorPos(&cursor) && GetWindowRect(window, &rect)) {
+                    app.drag_offset = (POINT){ cursor.x - rect.left, cursor.y - rect.top };
+                }
+                draw_frame(window);
+            }
+            return 0;
+        case WM_DISPLAYCHANGE:
+        case WM_SETTINGCHANGE:
+            if (app.ready && !app.dragging) fit_position(window, 0);
+            return 0;
+        case WM_DESTROY:
+            if (app.ready) save_settings(window);
+            app.ready = 0;
+            KillTimer(window, TIMER_ID);
+            if (app.reactions) use_reactions(window, 0);
+            app.pw_stopping = 1;
+            if (app.pw_wake_event) SetEvent(app.pw_wake_event);
+            if (app.pw_thread) {
+                WaitForSingleObject(app.pw_thread, 1500);
+                CloseHandle(app.pw_thread);
+                app.pw_thread = NULL;
+            }
+            if (app.pw_wake_event) {
+                CloseHandle(app.pw_wake_event);
+                app.pw_wake_event = NULL;
+            }
+            miso_sound_shutdown();
+            release_surface(&app.surface);
+            PostQuitMessage(0);
+            return 0;
+        default:
+            return DefWindowProcW(window, message, wparam, lparam);
+    }
+}
+
+static int run(void) {
+    HANDLE instance_lock = CreateMutexW(NULL, FALSE, L"Local\\MisoDesktop.MainInstance");
+    if (!instance_lock) {
+        MessageBoxW(NULL, L"Windows could not start Miso.", L"Miso Desktop", MB_OK | MB_ICONERROR);
+        return 1;
+    }
+    if (GetLastError() == ERROR_ALREADY_EXISTS) {
+        MessageBoxW(NULL, L"Miso is already on your desktop.", L"Miso Desktop", MB_OK | MB_ICONINFORMATION);
+        CloseHandle(instance_lock);
+        return 0;
+    }
+    enable_dpi_awareness();
+    load_settings();
+    miso_sound_init();
+
+    HINSTANCE instance = GetModuleHandleW(NULL);
+    HICON icon = LoadIconW(instance, MAKEINTRESOURCEW(1));
+    WNDCLASSEXW window_class = {0};
+    window_class.cbSize = sizeof(window_class);
+    window_class.lpfnWndProc = window_proc;
+    window_class.hInstance = instance;
+    window_class.hIcon = icon;
+    window_class.hIconSm = icon;
+    window_class.hCursor = LoadCursorW(NULL, IDC_HAND);
+    window_class.lpszClassName = CLASS_NAME;
+    if (!RegisterClassExW(&window_class)) {
+        MessageBoxW(NULL, L"Windows could not create Miso's window class.", cat_title(), MB_OK | MB_ICONERROR);
+        miso_sound_shutdown();
+        CloseHandle(instance_lock);
+        return 1;
+    }
+    int is_positioned = app.settings.x != INT32_MIN;
+    HWND window = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
+        CLASS_NAME, cat_title(), WS_POPUP, is_positioned ? app.settings.x : 0, is_positioned ? app.settings.y : 0,
+        1, 1, NULL, NULL, instance, NULL);
+    app.window = window;
+    app.timer_ms = 16;
+    if (!window || !size_surface(window) || !use_reactions(window, 1) || !SetTimer(window, TIMER_ID, (UINT)app.timer_ms, NULL)) {
+        MessageBoxW(NULL, L"Miso could not start its window or receive keyboard and mouse activity.", cat_title(), MB_OK | MB_ICONERROR);
+        if (window) DestroyWindow(window);
+        miso_sound_shutdown();
+        CloseHandle(instance_lock);
+        return 1;
+    }
+    apply_options_from_settings();
+
+    app.pw_stopping = 0;
+    app.pw_wake_event = CreateEventW(NULL, FALSE, FALSE, NULL);
+    app.pw_thread = CreateThread(NULL, 0, password_thread_proc, NULL, 0, NULL);
+
+    if (is_positioned) fit_position(window, 0);
+    else reset_position(window);
+    if (!draw_frame(window)) {
+        MessageBoxW(NULL, L"Windows could not show Miso's transparent window.", cat_title(), MB_OK | MB_ICONERROR);
+        DestroyWindow(window);
+        CloseHandle(instance_lock);
+        return 1;
+    }
+    app.ready = 1;
+    ShowWindow(window, SW_SHOWNOACTIVATE);
+    MSG message;
+    int status;
+    while ((status = GetMessageW(&message, NULL, 0, 0)) > 0) {
+        TranslateMessage(&message);
+        DispatchMessageW(&message);
+    }
+    CloseHandle(instance_lock);
+    return status < 0;
+}
+
+int WINAPI wWinMain(HINSTANCE instance, HINSTANCE previous, WCHAR *command_line, int show) {
+    (void)instance;
+    (void)previous;
+    (void)command_line;
+    (void)show;
+    return run();
+}

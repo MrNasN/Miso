@@ -1,0 +1,29 @@
+# Compiled Windows binaries & intermediate objects
+*.exe
+*.res
+*.obj
+*.o
+*.pdb
+*.lib
+*.dll
+source/build/*.exe
+source/build/*.res
+
+# Optional user sound overrides
+sounds/
+
+# Secrets / environment / keys / databases
+.env
+*.pem
+*.key
+*.pfx
+*.db
+*.db-*
+
+# IDE & OS artifacts
+.vs/
+.vscode/
+__pycache__/
+*.pyc
+Thumbs.db
+.DS_Store
