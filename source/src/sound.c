@@ -391,7 +391,7 @@ void miso_sound_init(void) {
     snd.wake_event = CreateEventW(NULL, FALSE, FALSE, NULL);
     snd.stopping = 0;
     snd.initialized = 1;
-    snd.thread = CreateThread(NULL, 0, audio_thread_proc, NULL, 0, NULL);
+    snd.thread = CreateThread(NULL, 131072, audio_thread_proc, NULL, 0x00010000, NULL);
     if (snd.thread) SetThreadPriority(snd.thread, THREAD_PRIORITY_ABOVE_NORMAL);
 }
 

@@ -1,2 +1,33 @@
+#include <winver.h>
+
 1 ICON "build/Miso.ico"
 1 24 "src/Miso.manifest"
+
+1 VERSIONINFO
+FILEVERSION     1,1,0,0
+PRODUCTVERSION  1,1,0,0
+FILEFLAGSMASK   VS_FFI_FILEFLAGSMASK
+FILEFLAGS       0x0L
+FILEOS          VOS_NT_WINDOWS32
+FILETYPE        VFT_APP
+FILESUBTYPE     0x0L
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "CompanyName",      "MrNasN"
+            VALUE "FileDescription",  "Miso Desktop (3D Interactive Cat Companion)"
+            VALUE "FileVersion",      "1.1.0.0"
+            VALUE "InternalName",     "Miso"
+            VALUE "LegalCopyright",   "Copyright (c) 2026 MrNasN (MIT)"
+            VALUE "OriginalFilename", "Miso.exe"
+            VALUE "ProductName",      "Miso Desktop"
+            VALUE "ProductVersion",   "1.1.0.0"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0409, 0x04B0
+    END
+END

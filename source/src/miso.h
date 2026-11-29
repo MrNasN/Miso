@@ -10,6 +10,7 @@
 #define MISO_MAX_CHIPS 16
 #define MISO_MAX_HELD 16
 #define MISO_NAME_MAX 32
+#define MISO_SPEECH_MAX 64
 
 enum { HAND_L = 0, HAND_R = 1 };
 enum { PAW_REST = 0, PAW_UP, PAW_KEY, PAW_MOUSE, PAW_LICK, PAW_SWAT };
@@ -91,6 +92,7 @@ typedef struct {
     int manual_privacy;
     int privacy_style;
     int show_name;
+    int show_sayings;
     wchar_t cat_name[MISO_NAME_MAX];
     uint64_t sleep_ms;
 } MisoOptions;
@@ -143,6 +145,7 @@ typedef struct {
     int hand;
     uint64_t at;
     int is_mod_combo;
+    unsigned async_vk;
 } MisoHeldKey;
 
 typedef struct {
@@ -203,6 +206,16 @@ typedef struct {
     float wig_z;
     float tail_down;
     float tail_wag;
+    float tail_phase;
+    float tail_amp;
+    float tail_lift;
+    float ear_tw;
+    uint64_t ear_tw_until;
+    uint64_t speech_at_ms;
+    uint64_t speech_until_ms;
+    uint64_t next_speech_ms;
+    int speech_idx;
+    wchar_t speech[MISO_SPEECH_MAX];
     uint32_t rng;
     MisoPawState paws[2];
     MisoKeyState keys[MISO_KEY_COUNT];
@@ -224,6 +237,9 @@ void miso_set_password_detected(MisoState *state, int detected, uint64_t now);
 int miso_privacy_active(const MisoState *state);
 
 void miso_key(MisoState *state, uint64_t now, unsigned scan, int extended, int down, unsigned vkey, const wchar_t *typed_label);
+void miso_sync_held_keys(MisoState *state, uint64_t now, int (*is_vk_down)(unsigned vk), int force_check);
+void miso_say(MisoState *state, uint64_t now, const wchar_t *text, uint64_t duration_ms);
+void miso_say_random(MisoState *state, uint64_t now, int greet_first);
 void miso_mouse(MisoState *state, uint64_t now, int dx, int dy, int down_mask, int up_mask, int wheel_delta);
 void miso_pointer(MisoState *state, uint64_t now, int has_pointer, float nx, float ny);
 void miso_pet_start(MisoState *state, uint64_t now, int side);

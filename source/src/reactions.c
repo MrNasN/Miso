@@ -181,8 +181,69 @@ void miso_default_options(MisoOptions *opts) {
     opts->manual_privacy = 0;
     opts->privacy_style = PRIVACY_GLASSES;
     opts->show_name = 1;
+    opts->show_sayings = 1;
     wcscpy(opts->cat_name, L"Miso");
     opts->sleep_ms = 20000;
+}
+
+static const wchar_t *const SPEECH_IDLE[] = {
+    L"Hello!! (=^\x2022\x03c9\x2022^=)",
+    L"Meow~ (=^\x2022\x03c9\x2022^=)",
+    L"You got this! (=^\x03c9^=)",
+    L"Keep going! (^._.^)/",
+    L"Stay hydrated~ \x2661",
+    L"Snack time? (^.\x03c9.^)",
+    L"Hehe~ :3 (=^-\x03c9-^=)",
+    L"Take a break! (^ \x03c9 ^)",
+    L"Focus mode (=^\x2022_\x2022^=)",
+    L"Ooh? (=^\x25e6\x03c9\x25e6^=)"
+};
+
+static const wchar_t *const SPEECH_PET[] = {
+    L"Purr~ \x2661 (=^-\x03c9-^=)",
+    L"More pets pls! \x2665 (^._.^)",
+    L"Hehe~ \x2665 (=^\x2022\x03c9\x2022^=)"
+};
+
+static const wchar_t *const SPEECH_WAKE[] = {
+    L"Good morning! (=\x2010\x03c9\x2010=)",
+    L"*stretch* Ready! (=^-\x03c9-^=)"
+};
+
+static void trigger_speech_pool(MisoState *s, uint64_t now, const wchar_t *const *pool, int count, uint64_t duration_ms) {
+    if (count <= 0) return;
+    int idx = (int)randf(s, 0.0f, (float)count - 0.01f);
+    if (count > 1 && wcscmp(pool[idx], s->speech) == 0) {
+        idx = (idx + 1) % count;
+    }
+    miso_say(s, now, pool[idx], duration_ms);
+}
+
+void miso_say(MisoState *state, uint64_t now, const wchar_t *text, uint64_t duration_ms) {
+    if (!text || !text[0] || duration_ms == 0) {
+        state->speech[0] = 0;
+        state->speech_until_ms = 0;
+        return;
+    }
+    wcsncpy(state->speech, text, MISO_SPEECH_MAX - 1);
+    state->speech[MISO_SPEECH_MAX - 1] = 0;
+    state->speech_at_ms = now;
+    state->speech_until_ms = now + duration_ms;
+    state->next_speech_ms = now + (uint64_t)randf(state, 28000.0f, 52000.0f);
+    if (state->ear_tw_until < now + 340) state->ear_tw_until = now + 340;
+    if (!state->bounce_at_ms || elapsed_ms(now, state->bounce_at_ms) > 500) {
+        state->bounce_at_ms = now;
+    }
+}
+
+void miso_say_random(MisoState *state, uint64_t now, int greet_first) {
+    int count = (int)(sizeof(SPEECH_IDLE) / sizeof(SPEECH_IDLE[0]));
+    if (greet_first || state->speech_idx == 0) {
+        state->speech_idx = 1;
+        miso_say(state, now, SPEECH_IDLE[0], 4000);
+        return;
+    }
+    trigger_speech_pool(state, now, SPEECH_IDLE, count, 3800);
 }
 
 int miso_privacy_active(const MisoState *state) {
@@ -240,12 +301,17 @@ static void up_pos(int hand, float fwd, float out[3]) {
 }
 
 static void wake_if_asleep(MisoState *s, uint64_t now) {
-    if (s->sleep_at_ms && now > s->sleep_at_ms) {
+    int was_asleep = (s->sleep_at_ms && now > s->sleep_at_ms);
+    if (was_asleep) {
         s->sleep_at_ms = 0;
         s->blink_until_ms = now + 320;
         s->blink_at_ms = now + 620;
         s->woke_at_ms = now;
         s->bounce_at_ms = now + 150;
+        s->ear_tw_until = now + 380;
+        if (s->opts.show_sayings && !miso_privacy_active(s)) {
+            trigger_speech_pool(s, now, SPEECH_WAKE, (int)(sizeof(SPEECH_WAKE) / sizeof(SPEECH_WAKE[0])), 3200);
+        }
     } else if (s->sleep_at_ms) {
         s->sleep_at_ms = 0;
     }
@@ -349,6 +415,7 @@ static int map_windows_key(unsigned scan, int extended, unsigned vkey, wchar_t *
             case 0x38: return 57; /* Right Alt */
             case 0x5b: return 54; /* Left Win */
             case 0x5c: return 58; /* Right Win */
+            case 0x37: wcscpy(custom_label, L"prt"); return 13; /* PrintScreen */
             case 0x53: wcscpy(custom_label, L"del"); return 13;
             case 0x48: wcscpy(custom_label, L"\x2191"); return 51;
             case 0x50: wcscpy(custom_label, L"\x2193"); return 51;
@@ -421,6 +488,27 @@ static void release_key_slot(MisoState *s, int slot, uint64_t now) {
     }
 }
 
+static unsigned resolve_async_vk(unsigned scan, int extended, unsigned vkey) {
+    if (!extended) {
+        switch (scan) {
+            case 0x2a: return 0xA0u; /* VK_LSHIFT */
+            case 0x36: return 0xA1u; /* VK_RSHIFT */
+            case 0x1d: return 0xA2u; /* VK_LCONTROL */
+            case 0x38: return 0xA4u; /* VK_LMENU */
+            default: break;
+        }
+    } else {
+        switch (scan) {
+            case 0x1d: return 0xA3u; /* VK_RCONTROL */
+            case 0x38: return 0xA5u; /* VK_RMENU */
+            case 0x5b: return 0x5Bu; /* VK_LWIN */
+            case 0x5c: return 0x5Cu; /* VK_RWIN */
+            default: break;
+        }
+    }
+    return vkey & 0xFFFFu;
+}
+
 void miso_reset(MisoState *state, uint64_t now) {
     MisoOptions opts = state->opts;
     if (opts.coat < 0 || opts.coat >= COAT_COUNT || opts.cat_name[0] == 0) miso_default_options(&opts);
@@ -437,9 +525,11 @@ void miso_reset(MisoState *state, uint64_t now) {
     state->jolt_at_ms = state->last_key_ms;
     state->bounce_at_ms = state->last_key_ms;
     state->blink_at_ms = now + 2500;
-    state->next_act_ms = now + 6000;
+    state->next_act_ms = now + 4500;
+    state->next_speech_ms = now + 26000;
     state->lid_dir = 1.0f;
     state->pupil = 1.0f;
+    state->tail_amp = 0.36f;
     state->wheel_dir = 1;
     miso_reset_key_labels(state);
     for (int h = 0; h < 2; ++h) {
@@ -452,18 +542,31 @@ void miso_reset(MisoState *state, uint64_t now) {
 }
 
 void miso_key(MisoState *state, uint64_t now, unsigned scan, int extended, int down, unsigned vkey, const wchar_t *typed_label) {
-    if (scan == 0xff || vkey == 0xff || (extended && scan == 0x2a)) return;
-    unsigned id = (scan & 0x7fu) | (extended ? 0x100u : 0u);
+    if ((scan == 0 && vkey == 0) || scan == 0xff || vkey == 0xff || (extended && scan == 0x2a)) return;
+    unsigned id = (scan & 0x7fu) | (extended ? 0x100u : 0u) | (scan == 0 ? ((vkey & 0xffu) << 16) : 0u);
+    unsigned async_vk = resolve_async_vk(scan, extended, vkey);
 
     if (!down) {
+        int slot = -1;
         for (int i = 0; i < state->held_count; ++i) {
             if (state->held[i].id == id) {
-                int idx = state->held[i].key_idx;
-                int wide = (idx == 56 || idx == 40 || idx == 13 || idx == 41 || idx == 52);
-                miso_sound_key(idx, 0, wide);
-                release_key_slot(state, i, now);
-                return;
+                slot = i;
+                break;
             }
+        }
+        if (slot < 0 && async_vk != 0) {
+            for (int i = 0; i < state->held_count; ++i) {
+                if (state->held[i].async_vk == async_vk) {
+                    slot = i;
+                    break;
+                }
+            }
+        }
+        if (slot >= 0) {
+            int idx = state->held[slot].key_idx;
+            int wide = (idx == 56 || idx == 40 || idx == 13 || idx == 41 || idx == 52);
+            miso_sound_key(idx, 0, wide);
+            release_key_slot(state, slot, now);
         }
         return;
     }
@@ -502,7 +605,7 @@ void miso_key(MisoState *state, uint64_t now, unsigned scan, int extended, int d
     }
     if (state->held_count < MISO_MAX_HELD) {
         state->held[state->held_count++] = (MisoHeldKey){
-            id, priv ? -1 : idx, hand, now, mod_active && !is_modifier_key(idx)
+            id, priv ? -1 : idx, hand, now, mod_active && !is_modifier_key(idx), async_vk
         };
     }
 
@@ -515,6 +618,19 @@ void miso_key(MisoState *state, uint64_t now, unsigned scan, int extended, int d
     }
     start_tap(state, hand, kx, kz, priv ? -1 : idx, label, now);
     state->paws[hand].held = 1;
+}
+
+void miso_sync_held_keys(MisoState *state, uint64_t now, int (*is_vk_down)(unsigned vk), int force_check) {
+    if (!is_vk_down || state->held_count <= 0) return;
+    for (int i = state->held_count - 1; i >= 0; --i) {
+        unsigned vk = state->held[i].async_vk;
+        if (!vk) continue;
+        int idx = state->held[i].key_idx;
+        uint64_t grace = force_check ? 30 : ((idx == 54 || idx == 58) ? 120 : 160);
+        if (elapsed_ms(now, state->held[i].at) >= grace && !is_vk_down(vk)) {
+            release_key_slot(state, i, now);
+        }
+    }
 }
 
 void miso_mouse(MisoState *state, uint64_t now, int dx, int dy, int down_mask, int up_mask, int wheel_delta) {
@@ -571,16 +687,24 @@ void miso_pet_end(MisoState *state, uint64_t now) {
 }
 
 void miso_pet_pulse(MisoState *state, uint64_t now, int side, uint64_t duration_ms) {
+    int was_happy = state->petting || (now < state->happy_until_ms);
     wake_if_asleep(state, now);
     state->pet_side = side ? side : -1;
     if (now + duration_ms > state->happy_until_ms) {
         state->happy_until_ms = now + duration_ms;
+    }
+    if (state->opts.show_sayings && !miso_privacy_active(state) && !was_happy &&
+        now > state->speech_until_ms + 2500) {
+        trigger_speech_pool(state, now, SPEECH_PET, (int)(sizeof(SPEECH_PET) / sizeof(SPEECH_PET[0])), 3000);
     }
 }
 
 void miso_trigger_spin(MisoState *state) {
     state->spinning = 1;
     state->spin = 0.0f;
+    if (state->opts.show_sayings && !miso_privacy_active(state)) {
+        miso_say(state, state->last_tick ? state->last_tick : state->started_at, L"Weee!! (=^\x25e6\x03c9\x25e6^=)", 2600);
+    }
 }
 
 void miso_trigger_sleep(MisoState *state, uint64_t now) {
@@ -589,6 +713,7 @@ void miso_trigger_sleep(MisoState *state, uint64_t now) {
     state->last_mouse_ms = 0;
     state->petting = 0;
     state->happy_until_ms = 0;
+    state->speech_until_ms = 0;
 }
 
 void miso_step(MisoState *s, uint64_t now) {
@@ -598,12 +723,17 @@ void miso_step(MisoState *s, uint64_t now) {
     if (now > s->last_tick) s->last_tick = now;
 
     for (int i = s->held_count - 1; i >= 0; --i) {
-        uint64_t limit = s->held[i].key_idx == 28 ? 300 : (s->held[i].is_mod_combo ? 1400 : 60000);
+        int idx = s->held[i].key_idx;
+        uint64_t limit = (idx == 28) ? 300 :
+                         ((idx == 54 || idx == 58) ? 700 :
+                         (s->held[i].is_mod_combo ? 1400 :
+                         (is_modifier_key(idx) ? 3500 : 5000)));
         if (elapsed_ms(now, s->held[i].at) > limit) release_key_slot(s, i, now);
     }
 
     if (s->opts.sleep_ms > 0 && !s->sleep_at_ms && elapsed_ms(now, s->last_input_ms) > s->opts.sleep_ms) {
         s->sleep_at_ms = now;
+        s->speech_until_ms = 0;
     }
 
     int asleep = (s->sleep_at_ms && now > s->sleep_at_ms);
@@ -660,22 +790,29 @@ void miso_step(MisoState *s, uint64_t now) {
     s->phase += dt * phase_rate;
 
     int happy = s->petting || (now < s->happy_until_ms);
+    if (s->opts.show_sayings && !asleep && !priv) {
+        if (s->next_speech_ms == 0) {
+            s->next_speech_ms = now + (uint64_t)randf(s, 22000.0f, 38000.0f);
+        } else if (now > s->next_speech_ms && now > s->speech_until_ms + 4000) {
+            trigger_speech_pool(s, now, SPEECH_IDLE, (int)(sizeof(SPEECH_IDLE) / sizeof(SPEECH_IDLE[0])), 3800);
+        }
+    }
     int can_act = !typing_recent && !asleep && !happy && !mouse_lean_on && !priv;
     if (can_act && now > s->next_act_ms) {
         static const int pool[] = {
-            ACT_LOOK_L, ACT_LOOK_R, ACT_TILT, ACT_EAR, ACT_EAR,
-            ACT_LICK, ACT_LICK, ACT_STARE, ACT_STARE, ACT_STRETCH, ACT_YAWN, ACT_TAIL
+            ACT_LOOK_L, ACT_LOOK_R, ACT_TILT, ACT_EAR, ACT_EAR, ACT_EAR,
+            ACT_LICK, ACT_STARE, ACT_STRETCH, ACT_YAWN, ACT_TAIL, ACT_TAIL, ACT_TAIL
         };
         int choice = pool[(int)randf(s, 0.0f, (float)(sizeof(pool) / sizeof(pool[0])) - 0.01f)];
         uint64_t dur = 1700;
-        if (choice == ACT_EAR) dur = 420;
+        if (choice == ACT_EAR) dur = 520;
         else if (choice == ACT_LICK) dur = 3200;
         else if (choice == ACT_STARE) dur = 4200;
         else if (choice == ACT_YAWN) dur = 1900;
-        else if (choice == ACT_TAIL) dur = 1400;
+        else if (choice == ACT_TAIL) dur = 2100;
         s->act = choice;
         s->act_until_ms = now + dur;
-        s->next_act_ms = now + (uint64_t)randf(s, 6000.0f, 14000.0f);
+        s->next_act_ms = now + (uint64_t)randf(s, 3600.0f, 8200.0f);
     }
     if (s->act != ACT_NONE && (now > s->act_until_ms || !can_act)) {
         s->act = ACT_NONE;
@@ -703,11 +840,50 @@ void miso_step(MisoState *s, uint64_t now) {
     s->low += (low_target - s->low) * k5;
 
     s->tail_down += ((asleep ? 1.0f : 0.0f) - s->tail_down) * (1.0f - expf(-dt * 2.6f));
-    if (s->act == ACT_TAIL && s->act_until_ms > now) {
-        float prog = 1.0f - (float)(s->act_until_ms - now) / 1400.0f;
-        s->tail_wag = sinf((float)now / 85.0f) * sinf(clampf(prog, 0.0f, 1.0f) * 3.1415926f);
+    float target_tail_speed = 2.5f;
+    float target_tail_amp = 0.40f;
+    float target_tail_lift = 0.0f;
+    if (asleep) {
+        target_tail_speed = 1.0f;
+        target_tail_amp = 0.06f;
+        target_tail_lift = -0.10f;
+    } else if (s->act == ACT_TAIL && s->act_until_ms > now) {
+        float prog = 1.0f - (float)(s->act_until_ms - now) / 2100.0f;
+        float burst = sinf(clampf(prog, 0.0f, 1.0f) * 3.1415926f);
+        target_tail_speed = 9.2f;
+        target_tail_amp = 0.45f + 0.72f * burst;
+        target_tail_lift = 0.16f * burst;
+    } else if (happy || s->spinning) {
+        target_tail_speed = 7.4f;
+        target_tail_amp = 0.94f;
+        target_tail_lift = 0.14f;
+    } else if (typing_recent) {
+        target_tail_speed = 3.5f + clampf(s->rate * 0.44f, 0.0f, 4.8f);
+        target_tail_amp = 0.54f + clampf(s->rate * 0.045f, 0.0f, 0.44f);
+        target_tail_lift = 0.07f;
+    } else if (mouse_lean_on || s->act == ACT_STARE) {
+        target_tail_speed = 3.3f;
+        target_tail_amp = 0.50f;
+        target_tail_lift = -0.04f;
+    } else if (now < s->speech_until_ms) {
+        target_tail_speed = 5.4f;
+        target_tail_amp = 0.70f;
+        target_tail_lift = 0.11f;
+    }
+    s->tail_amp  += (target_tail_amp  - s->tail_amp)  * k5;
+    s->tail_lift += (target_tail_lift - s->tail_lift) * k4;
+    s->tail_phase += dt * target_tail_speed;
+    if (s->tail_phase > 628.31853f) s->tail_phase -= 628.31853f;
+    s->tail_wag = sinf(s->tail_phase) * s->tail_amp;
+
+    if (s->act == ACT_EAR && s->act_until_ms > now) {
+        float ep = (float)(s->act_until_ms - now) / 520.0f;
+        s->ear_tw = sinf(ep * 3.1415926f * 3.0f) * 0.28f;
+    } else if (s->ear_tw_until > now) {
+        float ep = (float)(s->ear_tw_until - now) / 340.0f;
+        s->ear_tw = sinf(ep * 3.1415926f * 2.0f) * 0.16f;
     } else {
-        s->tail_wag = 0.0f;
+        s->ear_tw = 0.0f;
     }
 
     int key_gaze = typing_recent && (elapsed_ms(now, s->last_key_ms) < 1000);
@@ -899,7 +1075,12 @@ int miso_recommended_interval_ms(const MisoState *s, uint64_t now) {
     uint64_t recent = s->last_key_ms > s->last_mouse_ms ? s->last_key_ms : s->last_mouse_ms;
     if (s->woke_at_ms > recent) recent = s->woke_at_ms;
     if (s->last_cursor_ms > recent) recent = s->last_cursor_ms;
-    int active = s->petting || (now < s->happy_until_ms) || s->spinning ||
-                 miso_privacy_active(s) || (s->act != ACT_NONE) || (elapsed_ms(now, recent) < 8000);
-    return active ? 16 : 50;
+    int fast = s->petting || s->spinning || (s->held_count > 0) ||
+               (now < s->ear_tw_until) || (s->act == ACT_TAIL) || (s->act == ACT_EAR) ||
+               (elapsed_ms(now, recent) < 1800);
+    if (fast) return 16;
+    int active = (now < s->happy_until_ms) || (now < s->speech_until_ms) ||
+                 miso_privacy_active(s) || (s->act != ACT_NONE) ||
+                 (elapsed_ms(now, recent) < 8000);
+    return active ? 28 : 45;
 }

@@ -6,10 +6,10 @@
 #include <wchar.h>
 
 #define PI_F 3.14159265358979323846f
-#define TEX_SIZE 256
-#define MAX_VERTICES 4096
-#define MAX_INDICES 16384
-#define GLYPH_CACHE_MAX 256
+#define TEX_SIZE 128
+#define MAX_VERTICES 1536
+#define MAX_INDICES 8192
+#define GLYPH_CACHE_MAX 96
 
 enum {
     PAT_NONE    = 0,
@@ -181,7 +181,7 @@ static struct {
     int vcount;
     int icount;
     struct {
-        wchar_t text[MISO_NAME_MAX];
+        wchar_t text[MISO_SPEECH_MAX];
         int font_px;
         int w, h;
         uint8_t *alpha;
@@ -501,7 +501,7 @@ static struct {
 } cam;
 
 static void setup_camera(float spin, int rw, int rh) {
-    Vec3 target = v3(0.0f, 1.30f, 0.45f);
+    Vec3 target = v3(0.0f, 1.38f, 0.45f);
     cam.cam_pos = v3(
         sinf(spin) * 9.2f,
         4.55f,
@@ -1175,8 +1175,8 @@ static int get_glyph_bitmap(const wchar_t *text, int font_px, uint8_t **out_alph
         g.glyph_next = (g.glyph_next + 1) % GLYPH_CACHE_MAX;
     }
     if (g.glyph_cache[slot].alpha) free(g.glyph_cache[slot].alpha);
-    wcsncpy(g.glyph_cache[slot].text, text, MISO_NAME_MAX - 1);
-    g.glyph_cache[slot].text[MISO_NAME_MAX - 1] = 0;
+    wcsncpy(g.glyph_cache[slot].text, text, MISO_SPEECH_MAX - 1);
+    g.glyph_cache[slot].text[MISO_SPEECH_MAX - 1] = 0;
     g.glyph_cache[slot].font_px = font_px;
     g.glyph_cache[slot].w = bw;
     g.glyph_cache[slot].h = bh;
@@ -1222,11 +1222,12 @@ static void draw_glyph(uint32_t *dst, int w, int h, int cx, int cy,
     }
 }
 
-static void draw_rounded_pill(uint32_t *dst, int w, int h, float cx, float cy,
-                              const wchar_t *label, int font_px, float scale, float opacity,
-                              unsigned fill_r, unsigned fill_g, unsigned fill_b,
-                              unsigned bdr_r, unsigned bdr_g, unsigned bdr_b,
-                              unsigned txt_r, unsigned txt_g, unsigned txt_b) {
+static void draw_rounded_pill_ex(uint32_t *dst, int w, int h, float cx, float cy,
+                                 const wchar_t *label, int font_px, float scale, float opacity,
+                                 float pointer_h, float ptr_offset_x,
+                                 unsigned fill_r, unsigned fill_g, unsigned fill_b,
+                                 unsigned bdr_r, unsigned bdr_g, unsigned bdr_b,
+                                 unsigned txt_r, unsigned txt_g, unsigned txt_b) {
     if (opacity <= 0.01f || !label || !label[0]) return;
     uint8_t *ga = NULL;
     int gw = 0, gh = 0;
@@ -1244,27 +1245,50 @@ static void draw_rounded_pill(uint32_t *dst, int w, int h, float cx, float cy,
     float hx = bw * 0.5f - rad;
     float hy = bh * 0.5f - rad;
 
-    if (cy - bh * 0.5f < 1.0f) cy = bh * 0.5f + 1.0f;
-    if (cy + bh * 0.5f > (float)(h - 2)) cy = (float)(h - 2) - bh * 0.5f;
-    if (cx - bw * 0.5f < 1.0f) cx = bw * 0.5f + 1.0f;
+    if (cy - bh * 0.5f < 2.0f) cy = bh * 0.5f + 2.0f;
+    if (cy + bh * 0.5f + pointer_h > (float)(h - 2)) cy = (float)(h - 2) - bh * 0.5f - pointer_h;
+    if (cx - bw * 0.5f < 2.0f) cx = bw * 0.5f + 2.0f;
     if (cx + bw * 0.5f > (float)(w - 2)) cx = (float)(w - 2) - bw * 0.5f;
+
+    float ptr_cx = cx + ptr_offset_x;
+    float ptr_max = bw * 0.5f - rad - 5.0f * scale;
+    if (ptr_max < 0.0f) ptr_max = 0.0f;
+    if (ptr_cx < cx - ptr_max) ptr_cx = cx - ptr_max;
+    if (ptr_cx > cx + ptr_max) ptr_cx = cx + ptr_max;
+    float tri_base_y = cy + bh * 0.5f - border * 0.7f;
+    float tri_tip_y = cy + bh * 0.5f + pointer_h;
+    float tri_span_y = tri_tip_y - tri_base_y;
+    float tri_hw = 4.2f * scale;
+    float tri_cos = (pointer_h > 0.1f && tri_span_y > 0.1f) ? (tri_span_y / hypotf(tri_hw, tri_span_y)) : 1.0f;
 
     int x0 = (int)floorf(cx - bw * 0.5f - 2.0f); if (x0 < 0) x0 = 0;
     int x1 = (int)ceilf(cx + bw * 0.5f + 2.0f);  if (x1 >= w) x1 = w - 1;
     int y0 = (int)floorf(cy - bh * 0.5f - 2.0f); if (y0 < 0) y0 = 0;
-    int y1 = (int)ceilf(cy + bh * 0.5f + 2.0f);  if (y1 >= h) y1 = h - 1;
+    int y1 = (int)ceilf(cy + bh * 0.5f + pointer_h + 2.0f); if (y1 >= h) y1 = h - 1;
 
     for (int y = y0; y <= y1; ++y) {
-        float dy = fabsf((float)y + 0.5f - cy) - hy;
+        float py = (float)y + 0.5f;
+        float dy = fabsf(py - cy) - hy;
         if (dy < 0.0f) dy = 0.0f;
         for (int x = x0; x <= x1; ++x) {
-            float dx = fabsf((float)x + 0.5f - cx) - hx;
+            float px = (float)x + 0.5f;
+            float dx = fabsf(px - cx) - hx;
             if (dx < 0.0f) dx = 0.0f;
             float dist = hypotf(dx, dy) - rad;
+            if (pointer_h > 0.1f && py >= cy && tri_span_y > 0.1f) {
+                float frac = (py - tri_base_y) / tri_span_y;
+                if (frac >= -0.25f) {
+                    float w_at_y = tri_hw * (1.0f - clampf(frac, 0.0f, 1.0f));
+                    float sd_side = (fabsf(px - ptr_cx) - w_at_y) * tri_cos;
+                    float sd_bot = py - tri_tip_y;
+                    float sd_tri = sd_side > sd_bot ? sd_side : sd_bot;
+                    if (sd_tri < dist) dist = sd_tri;
+                }
+            }
             if (dist < 1.0f) {
                 float cov = clampf(1.0f - (dist + 0.5f), 0.0f, 1.0f);
                 float inside_fill = clampf(-dist - border + 0.5f, 0.0f, 1.0f);
-                unsigned fill_a = (unsigned)(235.0f * opacity * cov);
+                unsigned fill_a = (unsigned)(240.0f * opacity * cov);
                 unsigned r = (unsigned)lerpf((float)bdr_r, (float)fill_r, inside_fill);
                 unsigned gr = (unsigned)lerpf((float)bdr_g, (float)fill_g, inside_fill);
                 unsigned bl = (unsigned)lerpf((float)bdr_b, (float)fill_b, inside_fill);
@@ -1275,12 +1299,31 @@ static void draw_rounded_pill(uint32_t *dst, int w, int h, float cx, float cy,
     draw_glyph(dst, w, h, (int)(cx + 0.5f), (int)(cy + 0.5f), label, font_px, txt_r, txt_g, txt_b, opacity);
 }
 
+static void draw_rounded_pill(uint32_t *dst, int w, int h, float cx, float cy,
+                              const wchar_t *label, int font_px, float scale, float opacity,
+                              unsigned fill_r, unsigned fill_g, unsigned fill_b,
+                              unsigned bdr_r, unsigned bdr_g, unsigned bdr_b,
+                              unsigned txt_r, unsigned txt_g, unsigned txt_b) {
+    draw_rounded_pill_ex(dst, w, h, cx, cy, label, font_px, scale, opacity, 0.0f, 0.0f,
+                         fill_r, fill_g, fill_b, bdr_r, bdr_g, bdr_b, txt_r, txt_g, txt_b);
+}
+
 static void draw_rounded_chip(uint32_t *dst, int w, int h, float cx, float cy,
                               const wchar_t *label, float scale, float opacity) {
     int font_px = (int)(13.0f * scale + 0.5f);
     if (font_px < 9) font_px = 9;
     draw_rounded_pill(dst, w, h, cx, cy, label, font_px, scale, opacity,
                       251, 249, 242, 74, 71, 62, 48, 46, 42);
+}
+
+static void draw_speech_bubble(uint32_t *dst, int w, int h, float cx, float cy,
+                               float target_x, const wchar_t *label, float scale, float opacity) {
+    int font_px = (int)(13.5f * scale + 0.5f);
+    if (font_px < 13) font_px = 13;
+    float pill_scale = scale < 0.85f ? 0.85f : scale * 0.92f;
+    draw_rounded_pill_ex(dst, w, h, cx, cy, label, font_px, pill_scale, opacity,
+                         4.5f * pill_scale, target_x - cx,
+                         254, 252, 246, 56, 52, 46, 38, 35, 31);
 }
 
 static void draw_sunglasses(const Mat4 *head_xf, float glasses_t, float eye_y, float eye_spread) {
@@ -1504,16 +1547,23 @@ void miso_render_scene(uint32_t *destination, int width, int height, const MisoS
             {1.44f, 0.12f, -0.10f}, {1.46f, 0.12f,  0.26f}, {1.30f, 0.12f,  0.52f}
         };
         float td = s->tail_down * s->tail_down * (3.0f - 2.0f * s->tail_down);
+        float amp = s->tail_amp;
+        float lift = s->tail_lift;
+        float ph = s->tail_phase;
         Vec3 tpts[6];
         for (int i = 0; i < 6; ++i) {
             tpts[i] = v3_lerp(awake_pts[i], sleep_pts[i], td);
-            float w = (float)(i - 3) / 2.0f;
-            if (w > 0.0f) {
-                tpts[i].x += s->tail_wag * 0.22f * w * w;
-                tpts[i].y += fabsf(s->tail_wag) * 0.05f * w;
-            }
+            float t = (float)i / 5.0f;
+            float env = t * (0.35f + 0.65f * t) * (1.0f - td * 0.90f);
+            float w1 = sinf(ph - t * 2.4f);
+            float w2 = sinf(ph * 1.7f - t * 3.8f) * 0.28f;
+            float w3 = cosf(ph * 0.85f - t * 2.0f);
+            tpts[i].x += (w1 + w2) * amp * 0.34f * env;
+            tpts[i].y += lift * t * (1.0f - td) + fabsf(w1) * amp * 0.11f * env +
+                         sinf(s->phase) * 0.018f * t;
+            tpts[i].z += w3 * amp * 0.16f * env;
         }
-        float tail_rz = sinf((float)now / 900.0f) * 0.05f * (1.0f - s->tail_down);
+        float tail_rz = (sinf(ph * 0.5f) * 0.07f * amp + sinf(s->phase * 0.7f) * 0.03f) * (1.0f - td);
         Mat4 tail_xf = mat4_mul(body_root, mat4_rot_xyz(0, 0, tail_rz));
         build_catmull_tube(tpts, 6, v3(0, 0, 1), tail_thick, coat->tail);
         draw_mesh(&tail_xf, CULL_BACK, 0.0f, NULL, 0);
@@ -1590,12 +1640,12 @@ void miso_render_scene(uint32_t *destination, int width, int height, const MisoS
     build_sphere(1.0f, 32, 22, 0xFFFFFFFFu, 0, PI_F * 2.0f, 0, PI_F);
     draw_mesh(&head_ball, CULL_BACK, 0.0f, g.head_tex, 0);
 
-    float ear_tw = (s->act == ACT_EAR && s->act_until_ms > now)
-        ? sinf(((float)(s->act_until_ms - now) / 420.0f) * PI_F * 2.0f) * 0.28f : 0.0f;
+    float ear_tw = s->ear_tw;
+    float ear_breath = sinf(s->phase * 0.9f) * 0.025f * (asleep ? 0.4f : 1.0f);
     float happy_ear = s->lid_dir < 0.0f ? 0.2f * smoothstepf(0.5f, 1.0f, s->lid) : 0.0f;
     for (int ei = 0; ei < 2; ++ei) {
         float es = ei ? 1.0f : -1.0f;
-        float rz = es < 0 ? (0.24f + happy_ear + ear_tw) : (-0.24f - happy_ear - ear_tw * 0.5f);
+        float rz = es < 0 ? (0.24f + happy_ear + ear_tw + ear_breath) : (-0.24f - happy_ear - ear_tw * 0.5f - ear_breath);
         Mat4 em = mat4_mul(head_xf, mat4_mul(mat4_translate(es * 0.46f * ear_spread, 0.30f, -0.04f),
                            mat4_mul(mat4_rot_xyz(0, 0, rz), mat4_scale(ear_size, ear_size, ear_size))));
         Mat4 eo = mat4_mul(em, mat4_scale(1.0f, 1.0f, 0.5f));
@@ -1818,5 +1868,22 @@ void miso_render_scene(uint32_t *destination, int width, int height, const MisoS
             draw_glyph(destination, width, height, px + 1, py + 1, L"Z", z_sz, 40, 36, 32, alpha * 0.75f);
             draw_glyph(destination, width, height, px, py, L"Z", z_sz, 248, 246, 238, alpha);
         }
+    }
+
+    /* 11. Cute cat speech bubble */
+    if (!asleep && !miso_privacy_active(s) && s->speech[0] &&
+        now >= s->speech_at_ms && now < s->speech_until_ms) {
+        float age = (float)(now - s->speech_at_ms);
+        float rem = (float)(s->speech_until_ms - now);
+        float fade_in = clampf(age / 160.0f, 0.0f, 1.0f);
+        float fade_out = clampf(rem / 320.0f, 0.0f, 1.0f);
+        float op = fade_in * fade_out;
+        float pop_rise = (1.0f - fade_in) * 5.0f * ui_scale + (1.0f - fade_out) * 4.0f * ui_scale;
+        Vec3 head_top = mat4_pt(&head_xf, v3(0.0f, 1.05f, 0.05f));
+        float sx, sy, sz, iw;
+        project_point(head_top, &sx, &sy, &sz, &iw);
+        float hx = sx * 0.5f;
+        float hy = sy * 0.5f - 16.0f * ui_scale - pop_rise;
+        draw_speech_bubble(destination, width, height, hx, hy, hx, s->speech, ui_scale, op);
     }
 }

@@ -19,6 +19,7 @@ static const WCHAR SETTINGS_VALUE[] = L"WindowSettings";
 
 #define SETTINGS_MAGIC_V2 0x4D495332u
 #define SETTINGS_MAGIC_V3 0x4D495333u
+#define SETTINGS_MAGIC_V4 0x4D495334u
 
 enum {
     TIMER_ID = 1,
@@ -44,6 +45,9 @@ enum {
     CMD_PET_MISO,
     CMD_SPIN_MISO,
     CMD_SLEEP_MISO,
+    CMD_TOGGLE_SAYINGS,
+    CMD_SAY_HELLO,
+    CMD_OPEN_TELEGRAM,
     CMD_SLEEP_BASE = 50,
     CMD_EYE_BASE = 70,
     CMD_COAT_BASE = 100
@@ -94,6 +98,28 @@ typedef struct {
     int32_t privacy_style;
     int32_t show_name;
     WCHAR cat_name[MISO_NAME_MAX];
+} SettingsV3;
+
+typedef struct {
+    uint32_t magic;
+    int32_t x;
+    int32_t y;
+    int32_t size;
+    int32_t coat;
+    int32_t eye_color;
+    int32_t show_keyboard;
+    int32_t show_mouse;
+    int32_t left_mouse;
+    int32_t show_chips;
+    int32_t show_cap_letters;
+    int32_t follow_cursor;
+    int32_t sleep_idx;
+    int32_t sound_enabled;
+    int32_t auto_password;
+    int32_t privacy_style;
+    int32_t show_name;
+    WCHAR cat_name[MISO_NAME_MAX];
+    int32_t show_sayings;
 } Settings;
 
 typedef struct {
@@ -126,7 +152,14 @@ static struct {
     HANDLE pw_wake_event;
     volatile LONG pw_stopping;
     volatile LONG pw_detected;
+    HWND last_fg;
+    uint64_t last_trim_ms;
+    int was_asleep;
 } app;
+
+static void trim_working_set(void) {
+    SetProcessWorkingSetSize(GetCurrentProcess(), (SIZE_T)-1, (SIZE_T)-1);
+}
 
 /* --- Dynamic DPI helpers for Windows 7/8/10/11 (32-bit and 64-bit) --- */
 static void enable_dpi_awareness(void) {
@@ -176,6 +209,7 @@ static void apply_options_from_settings(void) {
     o->auto_password = app.settings.auto_password != 0;
     o->privacy_style = (app.settings.privacy_style == PRIVACY_CLOSE_EYES) ? PRIVACY_CLOSE_EYES : PRIVACY_GLASSES;
     o->show_name = app.settings.show_name != 0;
+    o->show_sayings = app.settings.show_sayings != 0;
     wcsncpy(o->cat_name, cat_title(), MISO_NAME_MAX - 1);
     o->cat_name[MISO_NAME_MAX - 1] = 0;
 
@@ -188,7 +222,7 @@ static void apply_options_from_settings(void) {
 
 static void default_settings(void) {
     memset(&app.settings, 0, sizeof(app.settings));
-    app.settings.magic = SETTINGS_MAGIC_V3;
+    app.settings.magic = SETTINGS_MAGIC_V4;
     app.settings.x = INT32_MIN;
     app.settings.y = 0;
     app.settings.size = CMD_SIZE_MEDIUM;
@@ -206,6 +240,7 @@ static void default_settings(void) {
     app.settings.privacy_style = PRIVACY_GLASSES;
     app.settings.show_name = 1;
     wcscpy(app.settings.cat_name, L"Miso");
+    app.settings.show_sayings = 1;
 }
 
 static void load_settings(void) {
@@ -235,7 +270,16 @@ static void load_settings(void) {
             app.settings.follow_cursor = v2->follow_cursor;
             app.settings.sleep_idx = v2->sleep_idx;
         }
-    } else if (status == ERROR_SUCCESS && size == sizeof(Settings) && buf.magic == SETTINGS_MAGIC_V3) {
+    } else if (status == ERROR_SUCCESS && size == sizeof(SettingsV3) && buf.magic == SETTINGS_MAGIC_V3) {
+        const SettingsV3 *v3 = (const SettingsV3 *)&buf;
+        if (v3->size >= CMD_SIZE_SMALL && v3->size <= CMD_SIZE_LARGE) {
+            memcpy(&app.settings, v3, sizeof(SettingsV3));
+            app.settings.magic = SETTINGS_MAGIC_V4;
+            app.settings.cat_name[MISO_NAME_MAX - 1] = 0;
+            if (!app.settings.cat_name[0]) wcscpy(app.settings.cat_name, L"Miso");
+            app.settings.show_sayings = 1;
+        }
+    } else if (status == ERROR_SUCCESS && size == sizeof(Settings) && buf.magic == SETTINGS_MAGIC_V4) {
         if (buf.size >= CMD_SIZE_SMALL && buf.size <= CMD_SIZE_LARGE) {
             app.settings = buf;
             app.settings.cat_name[MISO_NAME_MAX - 1] = 0;
@@ -248,7 +292,7 @@ static void load_settings(void) {
 static void save_settings(HWND window) {
     RECT rect;
     if (GetWindowRect(window, &rect)) {
-        app.settings.magic = SETTINGS_MAGIC_V3;
+        app.settings.magic = SETTINGS_MAGIC_V4;
         app.settings.x = rect.left;
         app.settings.y = rect.top;
         RegSetKeyValueW(HKEY_CURRENT_USER, SETTINGS_KEY, SETTINGS_VALUE, REG_BINARY, &app.settings, sizeof(app.settings));
@@ -416,7 +460,27 @@ static int is_shell_or_ime_window(const WCHAR *cls) {
            wcscmp(cls, L"WorkerW") == 0;
 }
 
-static int check_focused_password(IUIAutomation *uia, HWND fg, HWND focus_hw, const WCHAR *cls) {
+static void release_uia(IUIAutomation **uia, HMODULE *ole32, HMODULE *oleaut32, int *com_init,
+                        void (WINAPI *fn_couninit)(void)) {
+    if (*uia) {
+        IUIAutomation_Release(*uia);
+        *uia = NULL;
+    }
+    if (*com_init && fn_couninit) {
+        fn_couninit();
+        *com_init = 0;
+    }
+    if (*oleaut32) {
+        FreeLibrary(*oleaut32);
+        *oleaut32 = NULL;
+    }
+    if (*ole32) {
+        FreeLibrary(*ole32);
+        *ole32 = NULL;
+    }
+}
+
+static int check_focused_password_win32(HWND fg, HWND focus_hw, const WCHAR *cls) {
     if (!fg || fg == app.window || is_shell_or_ime_window(cls)) return 0;
     if (wcscmp(cls, L"Credential Dialog Xaml Host") == 0) return 1;
 
@@ -432,7 +496,10 @@ static int check_focused_password(IUIAutomation *uia, HWND fg, HWND focus_hw, co
             }
         }
     }
+    return -1;
+}
 
+static int check_focused_password_uia(IUIAutomation *uia, void (WINAPI *fn_sysfree)(BSTR)) {
     if (!uia) return 0;
     IUIAutomationElement *el = NULL;
     if (FAILED(IUIAutomation_GetFocusedElement(uia, &el)) || !el) return 0;
@@ -447,7 +514,7 @@ static int check_focused_password(IUIAutomation *uia, HWND fg, HWND focus_hw, co
             BSTR bname = NULL;
             if (SUCCEEDED(IUIAutomationElement_get_CurrentName(el, &bname)) && bname) {
                 if (name_looks_like_password(bname)) detected = 1;
-                SysFreeString(bname);
+                if (fn_sysfree) fn_sysfree(bname);
             }
         }
     }
@@ -457,15 +524,19 @@ static int check_focused_password(IUIAutomation *uia, HWND fg, HWND focus_hw, co
 
 static DWORD WINAPI password_thread_proc(LPVOID param) {
     (void)param;
-    /* STA matches standard UIA clients and avoids MTA COM contention with XAML/TextInputHost. */
-    HRESULT hr = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
+    typedef HRESULT (WINAPI *FnCoInit)(LPVOID, DWORD);
+    typedef HRESULT (WINAPI *FnCoCreate)(REFCLSID, LPUNKNOWN, DWORD, REFIID, LPVOID *);
+    typedef void (WINAPI *FnCoUninit)(void);
+    typedef void (WINAPI *FnSysFree)(BSTR);
+
+    HMODULE ole32 = NULL, oleaut32 = NULL;
+    FnCoInit fn_coinit = NULL;
+    FnCoCreate fn_cocreate = NULL;
+    FnCoUninit fn_couninit = NULL;
+    FnSysFree fn_sysfree = NULL;
     IUIAutomation *uia = NULL;
-    if (SUCCEEDED(hr)) {
-        if (FAILED(CoCreateInstance(&CLSID_CUIAutomation, NULL, CLSCTX_INPROC_SERVER,
-                                    &IID_IUIAutomation, (void **)&uia))) {
-            uia = NULL;
-        }
-    }
+    int com_init = 0;
+    int uia_failed = 0;
 
     HWND last_fg = NULL;
     HWND last_focus = NULL;
@@ -475,6 +546,20 @@ static DWORD WINAPI password_thread_proc(LPVOID param) {
     while (!app.pw_stopping) {
         DWORD wr = WaitForSingleObject(app.pw_wake_event, 350);
         if (app.pw_stopping) break;
+
+        if (!app.settings.auto_password) {
+            if (uia || com_init) {
+                release_uia(&uia, &ole32, &oleaut32, &com_init, fn_couninit);
+                fn_coinit = NULL; fn_cocreate = NULL; fn_couninit = NULL; fn_sysfree = NULL;
+                uia_failed = 0;
+                trim_working_set();
+            }
+            if (last_det) {
+                last_det = 0;
+                InterlockedExchange(&app.pw_detected, 0);
+            }
+            continue;
+        }
 
         HWND fg = GetForegroundWindow();
         HWND focus_hw = NULL;
@@ -495,17 +580,40 @@ static DWORD WINAPI password_thread_proc(LPVOID param) {
             last_fg = fg;
             last_focus = focus_hw;
             last_uia_ms = now;
-            if (app.settings.auto_password) {
-                last_det = check_focused_password(uia, fg, focus_hw, cls);
+            int fast_res = check_focused_password_win32(fg, focus_hw, cls);
+            if (fast_res >= 0) {
+                last_det = fast_res;
             } else {
-                last_det = 0;
+                if (!uia && !uia_failed) {
+                    if (!ole32) ole32 = LoadLibraryW(L"ole32.dll");
+                    if (!oleaut32) oleaut32 = LoadLibraryW(L"oleaut32.dll");
+                    if (ole32) {
+                        fn_coinit = (FnCoInit)(void *)GetProcAddress(ole32, "CoInitializeEx");
+                        fn_cocreate = (FnCoCreate)(void *)GetProcAddress(ole32, "CoCreateInstance");
+                        fn_couninit = (FnCoUninit)(void *)GetProcAddress(ole32, "CoUninitialize");
+                    }
+                    if (oleaut32) {
+                        fn_sysfree = (FnSysFree)(void *)GetProcAddress(oleaut32, "SysFreeString");
+                    }
+                    if (fn_coinit && fn_cocreate && SUCCEEDED(fn_coinit(NULL, COINIT_APARTMENTTHREADED))) {
+                        com_init = 1;
+                        if (FAILED(fn_cocreate(&CLSID_CUIAutomation, NULL, CLSCTX_INPROC_SERVER,
+                                               &IID_IUIAutomation, (void **)&uia))) {
+                            uia = NULL;
+                            uia_failed = 1;
+                        }
+                    } else {
+                        uia_failed = 1;
+                    }
+                    trim_working_set();
+                }
+                last_det = check_focused_password_uia(uia, fn_sysfree);
             }
             InterlockedExchange(&app.pw_detected, last_det);
         }
     }
 
-    if (uia) IUIAutomation_Release(uia);
-    if (SUCCEEDED(hr)) CoUninitialize();
+    release_uia(&uia, &ole32, &oleaut32, &com_init, fn_couninit);
     return 0;
 }
 
@@ -609,11 +717,19 @@ static void update_cursor_tracking(HWND window, uint64_t now) {
     }
 }
 
+static int is_async_vk_down(unsigned vk) {
+    return (GetAsyncKeyState((int)vk) & 0x8000) != 0;
+}
+
 static int draw_frame(HWND window) {
     uint64_t now = GetTickCount64();
+    HWND fg = GetForegroundWindow();
+    int fg_changed = (app.last_fg != NULL && fg != app.last_fg);
+    app.last_fg = fg;
     refresh_layout_labels(foreground_hkl());
     int pw = (int)InterlockedCompareExchange(&app.pw_detected, 0, 0);
     miso_set_password_detected(&app.state, pw, now);
+    miso_sync_held_keys(&app.state, now, is_async_vk_down, fg_changed);
     update_cursor_tracking(window, now);
     miso_step(&app.state, now);
     miso_render_scene(app.surface.pixels, app.surface.width, app.surface.height, &app.state, now);
@@ -628,6 +744,19 @@ static int draw_frame(HWND window) {
         app.timer_ms = next_ms;
         SetTimer(window, TIMER_ID, (UINT)next_ms, NULL);
     }
+
+    int is_asleep = (app.state.sleep_at_ms && now > app.state.sleep_at_ms);
+    if (is_asleep && !app.was_asleep) {
+        trim_working_set();
+        app.last_trim_ms = now;
+    } else if (!app.last_trim_ms && now - app.state.started_at >= 2000) {
+        trim_working_set();
+        app.last_trim_ms = now;
+    } else if (next_ms >= 45 && app.last_trim_ms && now - app.last_trim_ms >= 25000) {
+        trim_working_set();
+        app.last_trim_ms = now;
+    }
+    app.was_asleep = is_asleep;
     return drawn;
 }
 
@@ -864,6 +993,7 @@ static void open_menu(HWND window) {
     AppendMenuW(menu, MF_STRING | (app.settings.show_chips ? MF_CHECKED : 0), CMD_TOGGLE_CHIPS, L"Show key popups");
     AppendMenuW(menu, MF_STRING | (app.settings.show_cap_letters ? MF_CHECKED : 0), CMD_TOGGLE_CAPS, L"Show keycap letters");
     AppendMenuW(menu, MF_STRING | (app.settings.show_name ? MF_CHECKED : 0), CMD_TOGGLE_SHOW_NAME, L"Show cat name tag");
+    AppendMenuW(menu, MF_STRING | (app.settings.show_sayings ? MF_CHECKED : 0), CMD_TOGGLE_SAYINGS, L"Show cat sayings");
     AppendMenuW(menu, MF_STRING | (app.settings.show_keyboard ? MF_CHECKED : 0), CMD_TOGGLE_KEYBOARD, L"Show keyboard");
     AppendMenuW(menu, MF_STRING | (app.settings.show_mouse ? MF_CHECKED : 0), CMD_TOGGLE_MOUSE, L"Show mouse");
     AppendMenuW(menu, MF_STRING | (app.settings.left_mouse ? MF_CHECKED : 0), CMD_TOGGLE_LEFT_MOUSE, L"Mouse on left side");
@@ -887,12 +1017,15 @@ static void open_menu(HWND window) {
 
     AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
     AppendMenuW(menu, MF_STRING, CMD_PET_MISO, pet_lbl);
+    AppendMenuW(menu, MF_STRING, CMD_SAY_HELLO, L"Say something");
     AppendMenuW(menu, MF_STRING, CMD_RENAME_CAT, ren_lbl);
     AppendMenuW(menu, MF_STRING, CMD_SPIN_MISO, L"Spin around");
     AppendMenuW(menu, MF_STRING, CMD_SLEEP_MISO, L"Take a nap");
     AppendMenuW(menu, MF_STRING, CMD_RESET_POSITION, L"Reset position");
     AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
     AppendMenuW(menu, MF_STRING, CMD_EXIT_MISO, quit_lbl);
+    AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
+    AppendMenuW(menu, MF_STRING, CMD_OPEN_TELEGRAM, L"Made with \u2764\uFE0F by @MrNasN in Telegram");
 
     HWND previous = GetForegroundWindow();
     SetForegroundWindow(window);
@@ -903,6 +1036,14 @@ static void open_menu(HWND window) {
 
     if (selected == CMD_EXIT_MISO) {
         DestroyWindow(window);
+    } else if (selected == CMD_OPEN_TELEGRAM) {
+        HMODULE sh = LoadLibraryW(L"shell32.dll");
+        if (sh) {
+            typedef HINSTANCE (WINAPI *FnShellExecW)(HWND, LPCWSTR, LPCWSTR, LPCWSTR, LPCWSTR, INT);
+            FnShellExecW fn_exec = (FnShellExecW)(void *)GetProcAddress(sh, "ShellExecuteW");
+            if (fn_exec) fn_exec(window, L"open", L"https://t.me/MrNasN", NULL, NULL, SW_SHOWNORMAL);
+            FreeLibrary(sh);
+        }
     } else if (selected == CMD_RESET_POSITION) {
         reset_position(window);
         save_settings(window);
@@ -964,6 +1105,16 @@ static void open_menu(HWND window) {
         apply_options_from_settings();
         draw_frame(window);
         save_settings(window);
+    } else if (selected == CMD_TOGGLE_SAYINGS) {
+        app.settings.show_sayings = !app.settings.show_sayings;
+        apply_options_from_settings();
+        if (!app.settings.show_sayings) miso_say(&app.state, GetTickCount64(), NULL, 0);
+        else miso_say_random(&app.state, GetTickCount64(), 1);
+        draw_frame(window);
+        save_settings(window);
+    } else if (selected == CMD_SAY_HELLO) {
+        miso_say_random(&app.state, GetTickCount64(), 0);
+        draw_frame(window);
     } else if (selected == CMD_RENAME_CAT) {
         open_rename_dialog(window);
     } else if (selected == CMD_TOGGLE_CHIPS) {
@@ -1159,10 +1310,13 @@ static int run(void) {
         return 1;
     }
     apply_options_from_settings();
+    if (app.settings.show_sayings) {
+        miso_say(&app.state, GetTickCount64(), L"Hello!! (=^\x2022\x03c9\x2022^=)", 4200);
+    }
 
     app.pw_stopping = 0;
     app.pw_wake_event = CreateEventW(NULL, FALSE, FALSE, NULL);
-    app.pw_thread = CreateThread(NULL, 0, password_thread_proc, NULL, 0, NULL);
+    app.pw_thread = CreateThread(NULL, 262144, password_thread_proc, NULL, 0x00010000, NULL);
 
     if (is_positioned) fit_position(window, 0);
     else reset_position(window);
