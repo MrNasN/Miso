@@ -10,6 +10,25 @@
 #define MAX_VERTICES 1536
 #define MAX_INDICES 8192
 #define GLYPH_CACHE_MAX 96
+#define DEPTH_Z_MIN 3.0f
+#define DEPTH_Z_SPAN 14.0f
+#define DEPTH_Z_SCALE (65534.0f / DEPTH_Z_SPAN)
+#define BAND_OUT_H 32
+#define BAND_SSAA_H (BAND_OUT_H * 2)
+
+typedef struct {
+    int v_base;
+    int i_base;
+    int icount;
+    int min_y, max_y;
+    const uint32_t *tex;
+    const uint8_t *alpha_tex;
+    int aw, ah;
+    uint32_t ink_col;
+    float qz_shift;
+    float blend_alpha;
+    int use_vcol;
+} DrawBatch;
 
 enum {
     PAT_NONE    = 0,
@@ -165,26 +184,88 @@ static const EyeSpec EYE_SPECS[EYE_COUNT] = {
     { RGBX(0x4aa868), RGBX(0x74b9ec) }         /* EYE_ODD_GREEN_BLUE */
 };
 
+typedef struct { uint32_t frame, accent, tint; } GlassesColorSpec;
+static const GlassesColorSpec GLASSES_COLORS[GCOL_COUNT] = {
+    { RGBX(0x222329), RGBX(0x3a3c46), RGBX(0x0b0c10) }, /* GCOL_BLACK */
+    { RGBX(0x525762), RGBX(0x767d8a), RGBX(0x16181e) }, /* GCOL_GUNMETAL */
+    { RGBX(0xc8ced8), RGBX(0xe6ebf2), RGBX(0x1c222a) }, /* GCOL_SILVER */
+    { RGBX(0xd8b25a), RGBX(0xf2d282), RGBX(0x221b10) }, /* GCOL_GOLD */
+    { RGBX(0xd69288), RGBX(0xefb4aa), RGBX(0x241616) }, /* GCOL_ROSE_GOLD */
+    { RGBX(0x734424), RGBX(0xc27f42), RGBX(0x24160e) }, /* GCOL_TORTOISE */
+    { RGBX(0x4d3426), RGBX(0x73523e), RGBX(0x1e140e) }, /* GCOL_BROWN */
+    { RGBX(0x2a5496), RGBX(0x4e7bc2), RGBX(0x0f192b) }, /* GCOL_BLUE */
+    { RGBX(0x64ace6), RGBX(0x98cefa), RGBX(0x132436) }, /* GCOL_SKY */
+    { RGBX(0xe486a0), RGBX(0xf7b2c6), RGBX(0x2b151d) }, /* GCOL_PINK */
+    { RGBX(0xc63a46), RGBX(0xe86470), RGBX(0x291013) }, /* GCOL_RED */
+    { RGBX(0x4eb096), RGBX(0x7fd4bd), RGBX(0x112822) }, /* GCOL_MINT */
+    { RGBX(0xefeee8), RGBX(0xd4d2c9), RGBX(0x222328) }  /* GCOL_WHITE */
+};
+
+void miso_coat_swatch(int coat, uint32_t *c1, uint32_t *c2, uint32_t *c3, int *kind) {
+    if (coat < 0 || coat >= COAT_COUNT) coat = 0;
+    const CoatSpec *c = &COATS[coat];
+    if (coat == COAT_BLACK_GREEN || coat == COAT_BLACK_BLUE || coat == COAT_BLACK_GOLD) {
+        *kind = 3; *c1 = c->fur; *c2 = c->eye; *c3 = c->fur;
+    } else if (c->pattern & PAT_CALICO) {
+        *kind = 2; *c1 = c->fur; *c2 = c->patch_a; *c3 = c->patch_b;
+    } else if (coat == COAT_SIAMESE || coat == COAT_RAGDOLL) {
+        *kind = 1; *c1 = c->fur; *c2 = c->mask; *c3 = c->fur;
+    } else if (coat == COAT_TUXEDO || coat == COAT_TUXEDO_BIB || coat == COAT_GRAY_WHITE ||
+               coat == COAT_ORANGE_WHITE || coat == COAT_SILVER || coat == COAT_PINK_WHITE ||
+               (c->pattern & PAT_BICOLOR)) {
+        *kind = 1; *c1 = c->fur; *c2 = c->patch; *c3 = c->fur;
+    } else if (c->pattern & (PAT_TABBY | PAT_SPOTTED)) {
+        *kind = 1; *c1 = c->fur; *c2 = c->stripe; *c3 = c->fur;
+    } else {
+        *kind = 0; *c1 = c->fur; *c2 = c->fur; *c3 = c->fur;
+    }
+}
+
+void miso_eye_swatch(int eye_color, int active_coat, uint32_t *left, uint32_t *right) {
+    if (active_coat < 0 || active_coat >= COAT_COUNT) active_coat = 0;
+    if (eye_color <= 0 || eye_color >= EYE_COUNT) {
+        *left = COATS[active_coat].eye;
+        *right = COATS[active_coat].eye2;
+        return;
+    }
+    *left = EYE_SPECS[eye_color].left;
+    *right = EYE_SPECS[eye_color].right;
+}
+
+void miso_glasses_swatch(int glasses_color, uint32_t *c1, uint32_t *c2) {
+    if (glasses_color < 0 || glasses_color >= GCOL_COUNT) glasses_color = 0;
+    *c1 = GLASSES_COLORS[glasses_color].frame;
+    *c2 = GLASSES_COLORS[glasses_color].accent;
+}
+
 /* --- Cached buffers & textures --- */
 static struct {
-    int rw, rh;
+    int rw, rh, band_h;
     uint32_t *color;
-    float *depth;
+    uint16_t *depth;
     int out_w, out_h;
     uint8_t *alpha_copy;
     int cached_coat;
     uint32_t body_tex[TEX_SIZE * TEX_SIZE];
     uint32_t head_tex[TEX_SIZE * TEX_SIZE];
     Vert verts[MAX_VERTICES];
-    ScreenVert sverts[MAX_VERTICES];
     uint16_t indices[MAX_INDICES];
     int vcount;
     int icount;
+    ScreenVert *rec_verts;
+    int rec_vcount, rec_vcap;
+    uint16_t *rec_indices;
+    int rec_icount, rec_icap;
+    DrawBatch *batches;
+    int batch_count, batch_cap;
+    uint32_t frame_id;
     struct {
         wchar_t text[MISO_SPEECH_MAX];
         int font_px;
+        int tight;
         int w, h;
         uint8_t *alpha;
+        uint32_t last_frame;
     } glyph_cache[GLYPH_CACHE_MAX];
     int glyph_count;
     int glyph_next;
@@ -555,31 +636,70 @@ static uint32_t sample_tex(const uint32_t *tex, float u, float v) {
     return 0xFF000000u | (r << 16) | (gr << 8) | bl;
 }
 
-static void draw_mesh(const Mat4 *xf, int cull, float z_bias, const uint32_t *tex, int use_vcol) {
+static int rec_ensure(int add_v, int add_i) {
+    if (g.rec_vcount + add_v > g.rec_vcap) {
+        int nc = g.rec_vcap ? g.rec_vcap * 2 : 4096;
+        while (nc < g.rec_vcount + add_v) nc *= 2;
+        ScreenVert *nv = (ScreenVert *)realloc(g.rec_verts, (size_t)nc * sizeof(ScreenVert));
+        if (!nv) return 0;
+        g.rec_verts = nv;
+        g.rec_vcap = nc;
+    }
+    if (g.rec_icount + add_i > g.rec_icap) {
+        int nc = g.rec_icap ? g.rec_icap * 2 : 12288;
+        while (nc < g.rec_icount + add_i) nc *= 2;
+        uint16_t *ni = (uint16_t *)realloc(g.rec_indices, (size_t)nc * sizeof(uint16_t));
+        if (!ni) return 0;
+        g.rec_indices = ni;
+        g.rec_icap = nc;
+    }
+    if (g.batch_count + 1 > g.batch_cap) {
+        int nc = g.batch_cap ? g.batch_cap * 2 : 256;
+        DrawBatch *nb = (DrawBatch *)realloc(g.batches, (size_t)nc * sizeof(DrawBatch));
+        if (!nb) return 0;
+        g.batches = nb;
+        g.batch_cap = nc;
+    }
+    return 1;
+}
+
+static void record_batch(const Mat4 *xf, int cull, float z_bias, const uint32_t *tex,
+                         const uint8_t *alpha_tex, int aw, int ah, uint32_t ink_col,
+                         int use_vcol, float blend_alpha) {
+    if (g.vcount <= 0 || g.icount <= 0) return;
+    if (!rec_ensure(g.vcount, g.icount)) return;
+
+    int v_base = g.rec_vcount;
+    ScreenVert *sv_base = g.rec_verts + v_base;
     for (int i = 0; i < g.vcount; ++i) {
         Vec3 wp = mat4_pt(xf, g.verts[i].p);
-        ScreenVert *sv = &g.sverts[i];
+        ScreenVert *sv = &sv_base[i];
         project_point(wp, &sv->sx, &sv->sy, &sv->sz, &sv->inv_w);
+        sv->sz = (sv->sz - DEPTH_Z_MIN) * DEPTH_Z_SCALE;
         sv->u = g.verts[i].u;
         sv->v = g.verts[i].v;
         sv->col = g.verts[i].col;
     }
 
     int rw = g.rw, rh = g.rh;
+    int i_base = g.rec_icount;
+    int i_out = i_base;
+    int b_miny = rh, b_maxy = -1;
+
     for (int i = 0; i < g.icount; i += 3) {
-        const ScreenVert *a = &g.sverts[g.indices[i]];
-        const ScreenVert *b = &g.sverts[g.indices[i + 1]];
-        const ScreenVert *c = &g.sverts[g.indices[i + 2]];
+        uint16_t ia = g.indices[i], ib = g.indices[i + 1], ic = g.indices[i + 2];
+        const ScreenVert *a = &sv_base[ia];
+        const ScreenVert *b = &sv_base[ib];
+        const ScreenVert *c = &sv_base[ic];
 
         float area = (b->sx - a->sx) * (c->sy - a->sy) - (b->sy - a->sy) * (c->sx - a->sx);
         if (fabsf(area) < 1e-4f) continue;
         if (cull == CULL_BACK && area > 0.0f) continue;
         if (cull == CULL_FRONT && area < 0.0f) continue;
         if (area > 0.0f) {
-            const ScreenVert *tmp = b; b = c; c = tmp;
-            area = -area;
+            uint16_t ti = ib; ib = ic; ic = ti;
+            const ScreenVert *ts = b; b = c; c = ts;
         }
-        float inv_area = -1.0f / area;
 
         float min_xf = a->sx < b->sx ? a->sx : b->sx; if (c->sx < min_xf) min_xf = c->sx;
         float max_xf = a->sx > b->sx ? a->sx : b->sx; if (c->sx > max_xf) max_xf = c->sx;
@@ -592,12 +712,69 @@ static void draw_mesh(const Mat4 *xf, int cull, float z_bias, const uint32_t *te
         int y1 = (int)ceilf(max_yf);  if (y1 >= rh) y1 = rh - 1;
         if (x0 > x1 || y0 > y1) continue;
 
+        g.rec_indices[i_out++] = ia;
+        g.rec_indices[i_out++] = ib;
+        g.rec_indices[i_out++] = ic;
+        if (y0 < b_miny) b_miny = y0;
+        if (y1 > b_maxy) b_maxy = y1;
+    }
+
+    if (i_out == i_base) return;
+    DrawBatch *batch = &g.batches[g.batch_count++];
+    batch->v_base = v_base;
+    batch->i_base = i_base;
+    batch->icount = i_out - i_base;
+    batch->min_y = b_miny;
+    batch->max_y = b_maxy;
+    batch->tex = tex;
+    batch->alpha_tex = alpha_tex;
+    batch->aw = aw;
+    batch->ah = ah;
+    batch->ink_col = ink_col;
+    batch->qz_shift = -z_bias * 0.015f * DEPTH_Z_SCALE;
+    batch->blend_alpha = blend_alpha;
+    batch->use_vcol = use_vcol;
+    g.rec_vcount += g.vcount;
+    g.rec_icount = i_out;
+}
+
+static void raster_batch_band(const DrawBatch *batch, int rw, int sy0, int sy1) {
+    const ScreenVert *sv = g.rec_verts + batch->v_base;
+    const uint16_t *idx = g.rec_indices + batch->i_base;
+    const uint32_t *tex = batch->tex;
+    const uint8_t *alpha_tex = batch->alpha_tex;
+    int aw = batch->aw, ah = batch->ah;
+    uint32_t ink_col = batch->ink_col;
+    float qz_shift = batch->qz_shift;
+    float blend_alpha = batch->blend_alpha;
+    int use_vcol = batch->use_vcol;
+    int is_translucent = blend_alpha < 0.999f;
+
+    for (int i = 0; i < batch->icount; i += 3) {
+        const ScreenVert *a = &sv[idx[i]];
+        const ScreenVert *b = &sv[idx[i + 1]];
+        const ScreenVert *c = &sv[idx[i + 2]];
+
+        float min_yf = a->sy < b->sy ? a->sy : b->sy; if (c->sy < min_yf) min_yf = c->sy;
+        float max_yf = a->sy > b->sy ? a->sy : b->sy; if (c->sy > max_yf) max_yf = c->sy;
+        int y0 = (int)floorf(min_yf); if (y0 < sy0) y0 = sy0;
+        int y1 = (int)ceilf(max_yf);  if (y1 > sy1) y1 = sy1;
+        if (y0 > y1) continue;
+
+        float min_xf = a->sx < b->sx ? a->sx : b->sx; if (c->sx < min_xf) min_xf = c->sx;
+        float max_xf = a->sx > b->sx ? a->sx : b->sx; if (c->sx > max_xf) max_xf = c->sx;
+        int x0 = (int)floorf(min_xf); if (x0 < 0) x0 = 0;
+        int x1 = (int)ceilf(max_xf);  if (x1 >= rw) x1 = rw - 1;
+        if (x0 > x1) continue;
+
+        float area = (b->sx - a->sx) * (c->sy - a->sy) - (b->sy - a->sy) * (c->sx - a->sx);
+        if (area >= -1e-5f) continue;
+        float inv_area = -1.0f / area;
+
         float e0_dx = c->sy - b->sy;
         float e1_dx = a->sy - c->sy;
         float e2_dx = b->sy - a->sy;
-
         uint32_t flat_col = a->col;
-        float z_shift = -z_bias * 0.015f;
 
         for (int y = y0; y <= y1; ++y) {
             float py = (float)y + 0.5f;
@@ -605,30 +782,61 @@ static void draw_mesh(const Mat4 *xf, int cull, float z_bias, const uint32_t *te
             float w0_row = (px0 - b->sx) * (c->sy - b->sy) - (py - b->sy) * (c->sx - b->sx);
             float w1_row = (px0 - c->sx) * (a->sy - c->sy) - (py - c->sy) * (a->sx - c->sx);
             float w2_row = (px0 - a->sx) * (b->sy - a->sy) - (py - a->sy) * (b->sx - a->sx);
-
-            uint32_t *crow = g.color + y * rw;
-            float *zrow = g.depth + y * rw;
+            uint32_t *crow = g.color + (y - sy0) * rw;
+            uint16_t *zrow = g.depth + (y - sy0) * rw;
 
             for (int x = x0; x <= x1; ++x) {
                 if (w0_row >= 0.0f && w1_row >= 0.0f && w2_row >= 0.0f) {
                     float b0 = w0_row * inv_area;
                     float b1 = w1_row * inv_area;
                     float b2 = 1.0f - b0 - b1;
-                    float z = b0 * a->sz + b1 * b->sz + b2 * c->sz + z_shift;
-                    if (z < zrow[x]) {
-                        zrow[x] = z;
-                        if (tex) {
+                    int qzi = (int)(b0 * a->sz + b1 * b->sz + b2 * c->sz + qz_shift);
+                    uint16_t qz = (uint16_t)(qzi < 0 ? 0 : (qzi > 65534 ? 65534 : qzi));
+                    if (qz < zrow[x]) {
+                        if (alpha_tex) {
                             float iw = b0 * a->inv_w + b1 * b->inv_w + b2 * c->inv_w;
                             float u = (b0 * a->u * a->inv_w + b1 * b->u * b->inv_w + b2 * c->u * c->inv_w) / iw;
                             float v = (b0 * a->v * a->inv_w + b1 * b->v * b->inv_w + b2 * c->v * c->inv_w) / iw;
-                            crow[x] = sample_tex(tex, u, v);
-                        } else if (use_vcol) {
-                            unsigned r = (unsigned)(b0 * ((a->col >> 16) & 255u) + b1 * ((b->col >> 16) & 255u) + b2 * ((c->col >> 16) & 255u));
-                            unsigned gr = (unsigned)(b0 * ((a->col >> 8) & 255u) + b1 * ((b->col >> 8) & 255u) + b2 * ((c->col >> 8) & 255u));
-                            unsigned bl = (unsigned)(b0 * (a->col & 255u) + b1 * (b->col & 255u) + b2 * (c->col & 255u));
-                            crow[x] = 0xFF000000u | (r << 16) | (gr << 8) | bl;
+                            if (aw >= 2 && ah >= 2 && u >= 0.0f && u <= 1.0f && v >= 0.0f && v <= 1.0f) {
+                                float fu = u * (float)(aw - 1);
+                                float fv = v * (float)(ah - 1);
+                                int tx0 = (int)fu, ty0 = (int)fv;
+                                int tx1 = tx0 + 1 < aw ? tx0 + 1 : aw - 1;
+                                int ty1 = ty0 + 1 < ah ? ty0 + 1 : ah - 1;
+                                float fx = fu - (float)tx0, fy = fv - (float)ty0;
+                                float a0 = lerpf((float)alpha_tex[ty0 * aw + tx0], (float)alpha_tex[ty0 * aw + tx1], fx);
+                                float a1 = lerpf((float)alpha_tex[ty1 * aw + tx0], (float)alpha_tex[ty1 * aw + tx1], fx);
+                                float ga = lerpf(a0, a1, fy);
+                                if (ga > 10.0f) {
+                                    zrow[x] = qz;
+                                    crow[x] = lerp_col(crow[x], ink_col, ga / 255.0f);
+                                }
+                            } else if (aw == 1 && ah == 1 && u >= 0.0f && u <= 1.0f && v >= 0.0f && v <= 1.0f) {
+                                unsigned ga = alpha_tex[0];
+                                if (ga > 10) {
+                                    zrow[x] = qz;
+                                    crow[x] = lerp_col(crow[x], ink_col, (float)ga / 255.0f);
+                                }
+                            }
                         } else {
-                            crow[x] = flat_col;
+                            uint32_t src_col = flat_col;
+                            if (tex) {
+                                float iw = b0 * a->inv_w + b1 * b->inv_w + b2 * c->inv_w;
+                                float u = (b0 * a->u * a->inv_w + b1 * b->u * b->inv_w + b2 * c->u * c->inv_w) / iw;
+                                float v = (b0 * a->v * a->inv_w + b1 * b->v * b->inv_w + b2 * c->v * c->inv_w) / iw;
+                                src_col = sample_tex(tex, u, v);
+                            } else if (use_vcol) {
+                                unsigned r = (unsigned)(b0 * ((a->col >> 16) & 255u) + b1 * ((b->col >> 16) & 255u) + b2 * ((c->col >> 16) & 255u));
+                                unsigned gr = (unsigned)(b0 * ((a->col >> 8) & 255u) + b1 * ((b->col >> 8) & 255u) + b2 * ((c->col >> 8) & 255u));
+                                unsigned bl = (unsigned)(b0 * (a->col & 255u) + b1 * (b->col & 255u) + b2 * (c->col & 255u));
+                                src_col = 0xFF000000u | (r << 16) | (gr << 8) | bl;
+                            }
+                            if (is_translucent) {
+                                if (crow[x] != 0) crow[x] = lerp_col(crow[x], src_col, blend_alpha);
+                            } else {
+                                zrow[x] = qz;
+                                crow[x] = src_col;
+                            }
                         }
                     }
                 }
@@ -640,84 +848,16 @@ static void draw_mesh(const Mat4 *xf, int cull, float z_bias, const uint32_t *te
     }
 }
 
+static void draw_mesh_ex(const Mat4 *xf, int cull, float z_bias, const uint32_t *tex, int use_vcol, float blend_alpha) {
+    record_batch(xf, cull, z_bias, tex, NULL, 0, 0, 0, use_vcol, blend_alpha);
+}
+
+static void draw_mesh(const Mat4 *xf, int cull, float z_bias, const uint32_t *tex, int use_vcol) {
+    draw_mesh_ex(xf, cull, z_bias, tex, use_vcol, 1.0f);
+}
+
 static void draw_mesh_cap(const Mat4 *xf, int cull, float z_bias, const uint8_t *alpha_tex, int aw, int ah, uint32_t ink_col) {
-    for (int i = 0; i < g.vcount; ++i) {
-        Vec3 wp = mat4_pt(xf, g.verts[i].p);
-        ScreenVert *sv = &g.sverts[i];
-        project_point(wp, &sv->sx, &sv->sy, &sv->sz, &sv->inv_w);
-        sv->u = g.verts[i].u;
-        sv->v = g.verts[i].v;
-        sv->col = g.verts[i].col;
-    }
-
-    int rw = g.rw, rh = g.rh;
-    for (int i = 0; i < g.icount; i += 3) {
-        const ScreenVert *a = &g.sverts[g.indices[i]];
-        const ScreenVert *b = &g.sverts[g.indices[i + 1]];
-        const ScreenVert *c = &g.sverts[g.indices[i + 2]];
-
-        float area = (b->sx - a->sx) * (c->sy - a->sy) - (b->sy - a->sy) * (c->sx - a->sx);
-        if (fabsf(area) < 1e-4f) continue;
-        if (cull == CULL_BACK && area > 0.0f) continue;
-        if (cull == CULL_FRONT && area < 0.0f) continue;
-        if (area > 0.0f) {
-            const ScreenVert *tmp = b; b = c; c = tmp;
-            area = -area;
-        }
-        float inv_area = -1.0f / area;
-
-        float min_xf = a->sx < b->sx ? a->sx : b->sx; if (c->sx < min_xf) min_xf = c->sx;
-        float max_xf = a->sx > b->sx ? a->sx : b->sx; if (c->sx > max_xf) max_xf = c->sx;
-        float min_yf = a->sy < b->sy ? a->sy : b->sy; if (c->sy < min_yf) min_yf = c->sy;
-        float max_yf = a->sy > b->sy ? a->sy : b->sy; if (c->sy > max_yf) max_yf = c->sy;
-
-        int x0 = (int)floorf(min_xf); if (x0 < 0) x0 = 0;
-        int x1 = (int)ceilf(max_xf);  if (x1 >= rw) x1 = rw - 1;
-        int y0 = (int)floorf(min_yf); if (y0 < 0) y0 = 0;
-        int y1 = (int)ceilf(max_yf);  if (y1 >= rh) y1 = rh - 1;
-        if (x0 > x1 || y0 > y1) continue;
-
-        float e0_dx = c->sy - b->sy;
-        float e1_dx = a->sy - c->sy;
-        float e2_dx = b->sy - a->sy;
-        float z_shift = -z_bias * 0.015f;
-
-        for (int y = y0; y <= y1; ++y) {
-            float py = (float)y + 0.5f;
-            float px0 = (float)x0 + 0.5f;
-            float w0_row = (px0 - b->sx) * (c->sy - b->sy) - (py - b->sy) * (c->sx - b->sx);
-            float w1_row = (px0 - c->sx) * (a->sy - c->sy) - (py - c->sy) * (a->sx - c->sx);
-            float w2_row = (px0 - a->sx) * (b->sy - a->sy) - (py - a->sy) * (b->sx - a->sx);
-            uint32_t *crow = g.color + y * rw;
-            float *zrow = g.depth + y * rw;
-
-            for (int x = x0; x <= x1; ++x) {
-                if (w0_row >= 0.0f && w1_row >= 0.0f && w2_row >= 0.0f) {
-                    float b0 = w0_row * inv_area;
-                    float b1 = w1_row * inv_area;
-                    float b2 = 1.0f - b0 - b1;
-                    float z = b0 * a->sz + b1 * b->sz + b2 * c->sz + z_shift;
-                    if (z < zrow[x]) {
-                        float iw = b0 * a->inv_w + b1 * b->inv_w + b2 * c->inv_w;
-                        float u = (b0 * a->u * a->inv_w + b1 * b->u * b->inv_w + b2 * c->u * c->inv_w) / iw;
-                        float v = (b0 * a->v * a->inv_w + b1 * b->v * b->inv_w + b2 * c->v * c->inv_w) / iw;
-                        int tx = (int)(u * (float)aw);
-                        int ty = (int)(v * (float)ah);
-                        if (tx >= 0 && tx < aw && ty >= 0 && ty < ah) {
-                            unsigned ga = alpha_tex[ty * aw + tx];
-                            if (ga > 12) {
-                                zrow[x] = z;
-                                crow[x] = lerp_col(crow[x], ink_col, (float)ga / 255.0f);
-                            }
-                        }
-                    }
-                }
-                w0_row += e0_dx;
-                w1_row += e1_dx;
-                w2_row += e2_dx;
-            }
-        }
-    }
+    record_batch(xf, cull, z_bias, NULL, alpha_tex, aw, ah, ink_col, 0, 1.0f);
 }
 
 /* --- Mesh builders --- */
@@ -777,12 +917,11 @@ static void build_box(float w, float h, float d, uint32_t col) {
     }
 }
 
-static void build_rounded_slab(float w, float d, float r, float h, uint32_t top_col, uint32_t side_col) {
-    mesh_reset();
+static void gen_round_ring(float w, float d, float r, float z_off, float *px, float *pz, float *nx, float *nz) {
     float hx = w * 0.5f - r, hz = d * 0.5f - r;
+    if (hx < 0.0f) hx = 0.0f;
+    if (hz < 0.0f) hz = 0.0f;
     const int cseg = 3;
-    const int npts = 4 * (cseg + 1);
-    float px[16], pz[16];
     float cx[4] = { hx, -hx, -hx, hx };
     float cz[4] = { hz, hz, -hz, -hz };
     float a0[4] = { 0.0f, PI_F * 0.5f, PI_F, PI_F * 1.5f };
@@ -790,18 +929,41 @@ static void build_rounded_slab(float w, float d, float r, float h, uint32_t top_
     for (int q = 0; q < 4; ++q) {
         for (int k = 0; k <= cseg; ++k) {
             float a = a0[q] + ((float)k / (float)cseg) * (PI_F * 0.5f);
-            px[idx] = cx[q] + cosf(a) * r;
-            pz[idx] = cz[q] + sinf(a) * r;
+            float ca = cosf(a), sa = sinf(a);
+            px[idx] = cx[q] + ca * r;
+            pz[idx] = cz[q] + sa * r + z_off;
+            if (nx && nz) { nx[idx] = ca; nz[idx] = sa; }
             idx++;
         }
     }
-    int top_c = add_v(v3(0, h, 0), 0.5f, 0.5f, top_col);
+}
+
+static void build_chamfer_slab(float w_bot, float d_bot, float r_bot,
+                               float w_top, float d_top, float r_top,
+                               float z_off_top, float h, uint32_t top_col, uint32_t side_base) {
+    mesh_reset();
+    const int npts = 16;
+    float bx[16], bz[16], tx[16], tz[16], nx[16], nz[16];
+    gen_round_ring(w_bot, d_bot, r_bot, 0.0f, bx, bz, NULL, NULL);
+    gen_round_ring(w_top, d_top, r_top, z_off_top, tx, tz, nx, nz);
+
+    int top_c = add_v(v3(0, h, z_off_top), 0.5f, 0.5f, top_col);
     int top_ring = g.vcount;
-    for (int i = 0; i < npts; ++i) add_v(v3(px[i], h, pz[i]), 0, 0, top_col);
+    for (int i = 0; i < npts; ++i) add_v(v3(tx[i], h, tz[i]), 0, 0, top_col);
+
+    /* Separate skirt vertices with clean directional shading (front light, subtle side/back depth) */
     int side_top = g.vcount;
-    for (int i = 0; i < npts; ++i) add_v(v3(px[i], h, pz[i]), 0, 0, side_col);
+    for (int i = 0; i < npts; ++i) {
+        float dir_f = 0.85f + nz[i] * 0.07f - fabsf(nx[i]) * 0.02f;
+        uint32_t sc = scale_col(side_base, dir_f);
+        add_v(v3(tx[i], h, tz[i]), 0, 0, sc);
+    }
     int side_bot = g.vcount;
-    for (int i = 0; i < npts; ++i) add_v(v3(px[i], 0.0f, pz[i]), 0, 0, side_col);
+    for (int i = 0; i < npts; ++i) {
+        float dir_f = 0.78f + nz[i] * 0.07f - fabsf(nx[i]) * 0.02f;
+        uint32_t sc = scale_col(side_base, dir_f);
+        add_v(v3(bx[i], 0.0f, bz[i]), 0, 0, sc);
+    }
 
     for (int i = 0; i < npts; ++i) {
         int ni = (i + 1) % npts;
@@ -1098,9 +1260,11 @@ static uint32_t leg_line_color(float t, const CoatSpec *c) {
 }
 
 /* --- 2D GDI Unicode text rendering cache (supports English, Arabic, etc.) --- */
-static int get_glyph_bitmap(const wchar_t *text, int font_px, uint8_t **out_alpha, int *out_w, int *out_h) {
+static int get_glyph_bitmap_ex(const wchar_t *text, int font_px, int tight, uint8_t **out_alpha, int *out_w, int *out_h) {
     for (int i = 0; i < g.glyph_count; ++i) {
-        if (g.glyph_cache[i].font_px == font_px && wcscmp(g.glyph_cache[i].text, text) == 0) {
+        if (g.glyph_cache[i].font_px == font_px && g.glyph_cache[i].tight == tight &&
+            wcscmp(g.glyph_cache[i].text, text) == 0) {
+            g.glyph_cache[i].last_frame = g.frame_id;
             *out_alpha = g.glyph_cache[i].alpha;
             *out_w = g.glyph_cache[i].w;
             *out_h = g.glyph_cache[i].h;
@@ -1110,13 +1274,15 @@ static int get_glyph_bitmap(const wchar_t *text, int font_px, uint8_t **out_alph
     HDC dc = CreateCompatibleDC(NULL);
     if (!dc) return 0;
     int ss = 2;
-    HFONT font = CreateFontW(font_px * ss, 0, 0, 0, FW_BOLD, 0, 0, 0, DEFAULT_CHARSET,
+    HFONT font = CreateFontW(font_px * ss, 0, 0, 0, tight ? FW_SEMIBOLD : FW_BOLD, 0, 0, 0, DEFAULT_CHARSET,
                              OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY,
                              DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
     HGDIOBJ old_font = SelectObject(dc, font);
     SIZE sz = {0};
+    TEXTMETRICW tm = {0};
     int len = (int)wcslen(text);
     GetTextExtentPoint32W(dc, text, len, &sz);
+    GetTextMetricsW(dc, &tm);
     int pad_ss = 8;
     int bw = (sz.cx + pad_ss + ss - 1) / ss;
     int bh = (sz.cy + 4 + ss - 1) / ss;
@@ -1149,15 +1315,17 @@ static int get_glyph_bitmap(const wchar_t *text, int font_px, uint8_t **out_alph
 
     uint8_t *alpha = (uint8_t *)malloc((size_t)bw * (size_t)bh);
     const uint32_t *src = (const uint32_t *)bits;
-    for (int y = 0; y < bh; ++y) {
-        for (int x = 0; x < bw; ++x) {
-            unsigned sum = 0;
-            for (int dy = 0; dy < ss; ++dy) {
-                for (int dx = 0; dx < ss; ++dx) {
-                    sum += src[(y * ss + dy) * sw + (x * ss + dx)] & 255u;
+    if (alpha) {
+        for (int y = 0; y < bh; ++y) {
+            for (int x = 0; x < bw; ++x) {
+                unsigned sum = 0;
+                for (int dy = 0; dy < ss; ++dy) {
+                    for (int dx = 0; dx < ss; ++dx) {
+                        sum += src[(y * ss + dy) * sw + (x * ss + dx)] & 255u;
+                    }
                 }
+                alpha[y * bw + x] = (uint8_t)(sum / (unsigned)(ss * ss));
             }
-            alpha[y * bw + x] = (uint8_t)(sum / (unsigned)(ss * ss));
         }
     }
 
@@ -1166,26 +1334,82 @@ static int get_glyph_bitmap(const wchar_t *text, int font_px, uint8_t **out_alph
     SelectObject(dc, old_font);
     DeleteObject(font);
     DeleteDC(dc);
+    if (!alpha) return 0;
 
-    int slot;
+    if (tight) {
+        int x0 = bw, y0 = bh, x1 = -1, y1 = -1;
+        for (int y = 0; y < bh; ++y) {
+            for (int x = 0; x < bw; ++x) {
+                if (alpha[y * bw + x] > 4) {
+                    if (x < x0) x0 = x;
+                    if (x > x1) x1 = x;
+                    if (y < y0) y0 = y;
+                    if (y > y1) y1 = y;
+                }
+            }
+        }
+        if (x1 >= x0 && y1 >= y0) {
+            /* Keep uniform font cap-height vertically so small punctuation stays proportional */
+            int cap_y0 = (int)(tm.tmInternalLeading / ss);
+            int cap_y1 = (int)((tm.tmHeight - tm.tmDescent / 2) / ss);
+            if (cap_y0 < 0) cap_y0 = 0;
+            if (cap_y1 >= bh) cap_y1 = bh - 1;
+            int cy0 = (y0 > 0 ? y0 - 1 : 0);
+            int cy1 = (y1 + 1 < bh ? y1 + 1 : bh - 1);
+            if (cap_y0 < cy0) cy0 = cap_y0;
+            if (cap_y1 > cy1) cy1 = cap_y1;
+            int cx0 = x0 > 0 ? x0 - 1 : 0;
+            int cx1 = x1 + 1 < bw ? x1 + 1 : bw - 1;
+            int tw = cx1 - cx0 + 1;
+            int th = cy1 - cy0 + 1;
+            uint8_t *cropped = (uint8_t *)malloc((size_t)tw * (size_t)th);
+            if (cropped) {
+                for (int y = 0; y < th; ++y) {
+                    memcpy(cropped + y * tw, alpha + (cy0 + y) * bw + cx0, (size_t)tw);
+                }
+                free(alpha);
+                alpha = cropped;
+                bw = tw;
+                bh = th;
+            }
+        }
+    }
+
+    int slot = -1;
     if (g.glyph_count < GLYPH_CACHE_MAX) {
         slot = g.glyph_count++;
     } else {
-        slot = g.glyph_next % GLYPH_CACHE_MAX;
-        g.glyph_next = (g.glyph_next + 1) % GLYPH_CACHE_MAX;
+        for (int k = 0; k < GLYPH_CACHE_MAX; ++k) {
+            int cand = (g.glyph_next + k) % GLYPH_CACHE_MAX;
+            if (g.glyph_cache[cand].last_frame != g.frame_id) {
+                slot = cand;
+                g.glyph_next = (cand + 1) % GLYPH_CACHE_MAX;
+                break;
+            }
+        }
+        if (slot < 0) {
+            free(alpha);
+            return 0;
+        }
     }
     if (g.glyph_cache[slot].alpha) free(g.glyph_cache[slot].alpha);
     wcsncpy(g.glyph_cache[slot].text, text, MISO_SPEECH_MAX - 1);
     g.glyph_cache[slot].text[MISO_SPEECH_MAX - 1] = 0;
     g.glyph_cache[slot].font_px = font_px;
+    g.glyph_cache[slot].tight = tight;
     g.glyph_cache[slot].w = bw;
     g.glyph_cache[slot].h = bh;
     g.glyph_cache[slot].alpha = alpha;
+    g.glyph_cache[slot].last_frame = g.frame_id;
 
     *out_alpha = alpha;
     *out_w = bw;
     *out_h = bh;
     return 1;
+}
+
+static int get_glyph_bitmap(const wchar_t *text, int font_px, uint8_t **out_alpha, int *out_w, int *out_h) {
+    return get_glyph_bitmap_ex(text, font_px, 0, out_alpha, out_w, out_h);
 }
 
 static void blend_pixel(uint32_t *dst, unsigned r, unsigned gr, unsigned bl, unsigned a) {
@@ -1326,60 +1550,364 @@ static void draw_speech_bubble(uint32_t *dst, int w, int h, float cx, float cy,
                          254, 252, 246, 56, 52, 46, 38, 35, 31);
 }
 
-static void draw_sunglasses(const Mat4 *head_xf, float glasses_t, float eye_y, float eye_spread) {
-    if (glasses_t <= 0.02f) return;
-    float drop = (1.0f - glasses_t) * 0.42f;
-    float ex = 0.365f * eye_spread;
-    float gy = eye_y + 0.025f + drop;
-    float gz = 0.66f;
+/* Append one solid 4-sided 3D bar segment with end overlaps from p0 to p1 directly in target space. */
+static void append_3d_bar(Vec3 p0, Vec3 p1, float radius, float depth_z, uint32_t col, uint32_t side_col) {
+    Vec3 d = v3_sub(p1, p0);
+    float len = sqrtf(v3_dot(d, d));
+    if (len < 1e-5f) return;
+    Vec3 dir = v3_mul(d, 1.0f / len);
+    /* Expand endpoints slightly along direction so corner bends overlap seamlessly without hairline cracks */
+    Vec3 a = v3_sub(p0, v3_mul(dir, radius * 0.45f));
+    Vec3 b = v3_add(p1, v3_mul(dir, radius * 0.45f));
+    Vec3 n = v3_norm(v3_cross(dir, v3(0, 0, 1)));
+    if (v3_dot(n, n) < 0.05f) n = v3_norm(v3_cross(dir, v3(0, 1, 0)));
+    Vec3 fdir = v3_norm(v3_cross(n, dir));
+    Vec3 rx = v3_mul(n, radius);
+    Vec3 rz = v3_mul(fdir, depth_z * 0.5f);
 
-    /* Nose bridge */
-    Mat4 bridge = mat4_mul(*head_xf, mat4_translate(0.0f, gy + 0.06f, gz + 0.02f));
-    build_box(0.24f, 0.060f, 0.045f, RGBX(0x1f2026));
-    draw_mesh(&bridge, CULL_BACK, 1.4f, NULL, 0);
+    Vec3 va[4] = { v3_add(v3_sub(a, rx), rz), v3_add(v3_add(a, rx), rz), v3_sub(v3_add(a, rx), rz), v3_sub(v3_sub(a, rx), rz) };
+    Vec3 vb[4] = { v3_add(v3_sub(b, rx), rz), v3_add(v3_add(b, rx), rz), v3_sub(v3_add(b, rx), rz), v3_sub(v3_sub(b, rx), rz) };
+    uint32_t fcols[4] = { col, side_col, scale_col(col, 0.78f), side_col };
+    for (int f = 0; f < 4; ++f) {
+        int nf = (f + 1) & 3;
+        int base = g.vcount;
+        add_v(va[f], 0, 0, fcols[f]);
+        add_v(va[nf], 0, 0, fcols[f]);
+        add_v(vb[nf], 0, 0, fcols[f]);
+        add_v(vb[f], 0, 0, fcols[f]);
+        add_tri(base, base + 1, base + 2);
+        add_tri(base, base + 2, base + 3);
+    }
+    /* End caps for clean open-wire tips (top/bottom half-rims & temple arms) */
+    int c0 = g.vcount;
+    for (int k = 0; k < 4; ++k) add_v(va[k], 0, 0, side_col);
+    add_tri(c0, c0 + 2, c0 + 1); add_tri(c0, c0 + 3, c0 + 2);
+    int c1 = g.vcount;
+    for (int k = 0; k < 4; ++k) add_v(vb[k], 0, 0, side_col);
+    add_tri(c1, c1 + 1, c1 + 2); add_tri(c1, c1 + 2, c1 + 3);
+}
+
+static void build_wire_path(const Vec3 *pts, int n, int closed, float r_base, float r_top,
+                            int top_count, float depth_z, uint32_t col) {
+    mesh_reset();
+    if (n < 2) return;
+    int segs = closed ? n : (n - 1);
+    uint32_t side_col = scale_col(col, 0.84f);
+    for (int i = 0; i < segs; ++i) {
+        int ni = (i + 1) % n;
+        float r = (i < top_count) ? r_top : r_base;
+        append_3d_bar(pts[i], pts[ni], r, depth_z, col, side_col);
+    }
+}
+
+static void build_poly_sheet(const Vec3 *pts, int n, float z_off, uint32_t col) {
+    mesh_reset();
+    if (n < 3) return;
+    float cx = 0.0f, cy = 0.0f, cz = 0.0f;
+    for (int i = 0; i < n; ++i) { cx += pts[i].x; cy += pts[i].y; cz += pts[i].z; }
+    cx /= (float)n; cy /= (float)n; cz /= (float)n;
+    int c = add_v(v3(cx, cy, cz + z_off), 0.5f, 0.5f, col);
+    int ring = g.vcount;
+    for (int i = 0; i < n; ++i) add_v(v3(pts[i].x, pts[i].y, pts[i].z + z_off), 0, 0, col);
+    for (int i = 0; i < n; ++i) add_tri(c, ring + i, ring + ((i + 1) % n));
+}
+
+/* Generate canonical lens contour (+X = outer temple side, -X = inner nose side) */
+static int gen_canon_rect_pts(float hw_top, float hw_bot, float hh, float r, float *lx, float *ly) {
+    int idx = 0;
+    const int arc = 3;
+    float ox_t = hw_top - r, ox_b = hw_bot - r, oy = hh - r;
+    float cx[4] = { ox_t, -ox_t, -ox_b, ox_b };
+    float cy[4] = { oy, oy, -oy, -oy };
+    float a0[4] = { 0.0f, PI_F * 0.5f, PI_F, PI_F * 1.5f };
+    for (int q = 0; q < 4; ++q) {
+        for (int k = 0; k <= arc; ++k) {
+            float a = a0[q] + ((float)k / (float)arc) * (PI_F * 0.5f);
+            lx[idx] = cx[q] + cosf(a) * r;
+            ly[idx] = cy[q] + sinf(a) * r;
+            idx++;
+        }
+    }
+    return idx;
+}
+
+static Mat4 lens_frame_xf(const Mat4 *head_xf, float es, float ex, float gy, float gz) {
+    return mat4_mul(*head_xf, mat4_mul(mat4_translate(es * ex, gy, gz),
+                                       mat4_rot_xyz(0.0f, -es * 0.14f, -es * 0.02f)));
+}
+
+static Vec3 lens_to_head(float es, float ex, float gy, float gz, Vec3 local_p) {
+    Mat4 m = mat4_mul(mat4_translate(es * ex, gy, gz), mat4_rot_xyz(0.0f, -es * 0.14f, -es * 0.02f));
+    return mat4_pt(&m, local_p);
+}
+
+static void draw_eyewear_instance(const Mat4 *head_xf, int style, int color_idx, float eye_y, float eye_spread, float anim_t) {
+    if (style <= GLASSES_NONE || style >= GLASSES_STYLE_COUNT || anim_t <= 0.02f) return;
+    if (color_idx < 0 || color_idx >= GCOL_COUNT) color_idx = 0;
+    const GlassesColorSpec *gc = &GLASSES_COLORS[color_idx];
+    uint32_t frame_col = gc->frame;
+    uint32_t accent_col = gc->accent;
+    uint32_t arm_col = scale_col(frame_col, 0.90f);
+    uint32_t side_col = scale_col(frame_col, 0.82f);
+    uint32_t metal_col = (color_idx == GCOL_SILVER || color_idx == GCOL_GOLD || color_idx == GCOL_ROSE_GOLD)
+                         ? accent_col : RGBX(0xcfd6e0);
+
+    float drop = (1.0f - anim_t) * 0.42f;
+    float ex = 0.365f * eye_spread;
+    float gy = eye_y - (style == GLASSES_SUNGLASSES ? 0.015f : 0.030f) + drop;
+    float gz = 0.675f;
+
+    if (style == GLASSES_SUNGLASSES) {
+        Vec3 bl = lens_to_head(-1.0f, ex, gy, gz, v3(+0.22f, 0.06f, 0.018f));
+        Vec3 br = lens_to_head(+1.0f, ex, gy, gz, v3(-0.22f, 0.06f, 0.018f));
+        Vec3 bm = v3(0.0f, (bl.y + br.y) * 0.5f + 0.01f, (bl.z + br.z) * 0.5f + 0.02f);
+        Vec3 bpts[3] = { bl, bm, br };
+        build_wire_path(bpts, 3, 0, 0.028f, 0.028f, 3, 0.042f, frame_col);
+        draw_mesh(head_xf, CULL_NONE, 1.48f, NULL, 0);
+
+        for (int side_i = 0; side_i < 2; ++side_i) {
+            float es = side_i ? 1.0f : -1.0f;
+            Mat4 frame_xf = lens_frame_xf(head_xf, es, ex, gy, gz);
+            build_rounded_lens(0.54f, 0.42f, 0.105f, 0.038f, frame_col);
+            draw_mesh(&frame_xf, CULL_BACK, 1.45f, NULL, 0);
+
+            Mat4 lens_xf = mat4_mul(frame_xf, mat4_translate(0.0f, 0.0f, 0.008f));
+            build_rounded_lens(0.47f, 0.35f, 0.085f, 0.040f, gc->tint);
+            draw_mesh(&lens_xf, CULL_BACK, 1.55f, NULL, 0);
+
+            Mat4 shine1 = mat4_mul(frame_xf, mat4_mul(mat4_translate(-0.08f, 0.03f, 0.052f), mat4_rot_xyz(0, 0, -0.62f)));
+            build_box(0.036f, 0.22f, 0.008f, RGBX(0xdbe0ec));
+            draw_mesh(&shine1, CULL_NONE, 1.65f, NULL, 0);
+
+            Mat4 shine2 = mat4_mul(frame_xf, mat4_mul(mat4_translate(0.01f, -0.01f, 0.052f), mat4_rot_xyz(0, 0, -0.62f)));
+            build_box(0.020f, 0.16f, 0.008f, RGBX(0xbec6d6));
+            draw_mesh(&shine2, CULL_NONE, 1.65f, NULL, 0);
+
+            Vec3 h_start = lens_to_head(es, ex, gy, gz, v3(es * 0.26f, 0.07f, 0.015f));
+            Vec3 h_mid   = v3(es * 0.72f, h_start.y - 0.01f, 0.04f);
+            Vec3 h_tip   = v3(es * 0.70f, h_start.y - 0.08f, -0.14f);
+            mesh_reset();
+            append_3d_bar(h_start, h_mid, 0.022f, 0.038f, arm_col, side_col);
+            append_3d_bar(h_mid, h_tip, 0.024f, 0.038f, accent_col, accent_col);
+            draw_mesh(head_xf, CULL_NONE, 1.44f, NULL, 0);
+        }
+        return;
+    }
+
+    Vec3 bridge_in_l = v3(0, 0, 0), bridge_in_r = v3(0, 0, 0);
+    Vec3 hinge_l = v3(0, 0, 0), hinge_r = v3(0, 0, 0);
 
     for (int side_i = 0; side_i < 2; ++side_i) {
         float es = side_i ? 1.0f : -1.0f;
-        Mat4 frame_xf = mat4_mul(*head_xf, mat4_mul(mat4_translate(es * ex, gy, gz),
-                                                    mat4_rot_xyz(0.0f, -es * 0.15f, -es * 0.03f)));
-        /* Sleek charcoal outer rim sized to fully cover irises */
-        build_rounded_lens(0.54f, 0.42f, 0.105f, 0.038f, RGBX(0x282932));
-        draw_mesh(&frame_xf, CULL_BACK, 1.45f, NULL, 0);
+        Mat4 frame_xf = lens_frame_xf(head_xf, es, ex, gy, gz);
+        float lx[28], ly[28];
+        Vec3 pts[28];
+        int npts = 0;
 
-        /* Jet black lens */
-        Mat4 lens_xf = mat4_mul(frame_xf, mat4_translate(0.0f, 0.0f, 0.008f));
-        build_rounded_lens(0.47f, 0.35f, 0.085f, 0.040f, RGBX(0x09090d));
-        draw_mesh(&lens_xf, CULL_BACK, 1.55f, NULL, 0);
+        Vec3 b_anchor = v3(0, 0, 0), h_anchor = v3(0, 0, 0);
 
-        /* Two crisp diagonal lens shine strips so shades stand out on black coats too */
-        Mat4 shine1 = mat4_mul(frame_xf, mat4_mul(mat4_translate(-0.08f, 0.03f, 0.052f), mat4_rot_xyz(0, 0, -0.62f)));
-        build_box(0.036f, 0.22f, 0.008f, RGBX(0xdbe0ec));
-        draw_mesh(&shine1, CULL_NONE, 1.65f, NULL, 0);
+        if (style == GLASSES_ROUND) {
+            npts = 24;
+            for (int k = 0; k < npts; ++k) {
+                float a = ((float)k / (float)npts) * PI_F * 2.0f;
+                lx[k] = cosf(a) * 0.205f;
+                ly[k] = sinf(a) * 0.200f;
+                pts[k] = v3(es * lx[k], ly[k], 0.0f);
+            }
+            build_poly_sheet(pts, npts, -0.005f, RGBX(0xdbefff));
+            draw_mesh_ex(&frame_xf, CULL_NONE, 1.42f, NULL, 0, 0.11f);
 
-        Mat4 shine2 = mat4_mul(frame_xf, mat4_mul(mat4_translate(0.01f, -0.01f, 0.052f), mat4_rot_xyz(0, 0, -0.62f)));
-        build_box(0.020f, 0.16f, 0.008f, RGBX(0xbec6d6));
-        draw_mesh(&shine2, CULL_NONE, 1.65f, NULL, 0);
+            build_wire_path(pts, npts, 1, 0.015f, 0.015f, npts, 0.028f, frame_col);
+            draw_mesh(&frame_xf, CULL_NONE, 1.52f, NULL, 0);
 
-        /* Side temple arms wrapping back toward ears */
-        Mat4 arm = mat4_mul(*head_xf, mat4_mul(mat4_translate(es * (ex + 0.24f), gy + 0.07f, gz - 0.34f),
-                                               mat4_rot_xyz(0.0f, es * 0.14f, 0.0f)));
-        build_box(0.040f, 0.050f, 0.68f, RGBX(0x23242b));
-        draw_mesh(&arm, CULL_BACK, 1.4f, NULL, 0);
+            b_anchor = v3(-es * 0.200f, 0.035f, 0.0f);
+            h_anchor = v3(+es * 0.200f, 0.035f, 0.0f);
+        } else if (style == GLASSES_HALF_BOTTOM) {
+            /* Under-rim curved U-wire with crisp inner upturned tips & outer wings */
+            npts = 15;
+            for (int k = 0; k < npts; ++k) {
+                float u = (float)k / (float)(npts - 1);
+                float a = u * PI_F;
+                lx[k] = cosf(a) * 0.238f;
+                float yc = -sinf(a) * 0.168f;
+                if (k == 0) yc += 0.018f;
+                if (k == npts - 1) yc += 0.048f;
+                ly[k] = yc;
+                pts[k] = v3(es * lx[k], ly[k], 0.0f);
+            }
+            /* Soft semi-circular upper lens sheet */
+            Vec3 sheet_pts[17];
+            for (int k = 0; k < npts; ++k) sheet_pts[k] = pts[k];
+            sheet_pts[15] = v3(-es * 0.220f, 0.130f, 0.0f);
+            sheet_pts[16] = v3(+es * 0.220f, 0.130f, 0.0f);
+            build_poly_sheet(sheet_pts, 17, -0.005f, RGBX(0xe2f0ff));
+            draw_mesh_ex(&frame_xf, CULL_NONE, 1.42f, NULL, 0, 0.09f);
+
+            build_wire_path(pts, npts, 0, 0.016f, 0.016f, npts, 0.026f, frame_col);
+            draw_mesh(&frame_xf, CULL_NONE, 1.52f, NULL, 0);
+
+            b_anchor = v3(-es * 0.228f, -0.005f, 0.0f);
+            h_anchor = v3(pts[0].x, pts[0].y, 0.0f);
+        } else {
+            /* Rectangular-based optical styles: Classic full-rim, Top half-rim, Rimless, Browline */
+            float hw_b = (style == GLASSES_BROWLINE) ? 0.208f : 0.214f;
+            float cr   = (style == GLASSES_BROWLINE) ? 0.056f : 0.046f;
+            npts = gen_canon_rect_pts(0.242f, hw_b, 0.172f, cr, lx, ly);
+            for (int k = 0; k < npts; ++k) pts[k] = v3(es * lx[k], ly[k], 0.0f);
+
+            build_poly_sheet(pts, npts, -0.005f, RGBX(0xddeeff));
+            draw_mesh_ex(&frame_xf, CULL_NONE, 1.42f, NULL, 0, style == GLASSES_RIMLESS ? 0.14f : 0.11f);
+
+            if (style == GLASSES_RECT) {
+                /* Full rim with slightly thicker brow bar along top edge (indices 2..5) */
+                build_wire_path(pts, npts, 1, 0.013f, 0.019f, 7, 0.028f, frame_col);
+                draw_mesh(&frame_xf, CULL_NONE, 1.52f, NULL, 0);
+                b_anchor = v3(-es * 0.238f, 0.082f, 0.0f);
+                h_anchor = v3(+es * 0.238f, 0.082f, 0.0f);
+            } else if (style == GLASSES_HALF_TOP) {
+                /* Subtle crystal lower perimeter + solid upper half frame */
+                build_wire_path(pts, npts, 1, 0.007f, 0.007f, npts, 0.014f, RGBX(0xdce6f2));
+                draw_mesh_ex(&frame_xf, CULL_NONE, 1.46f, NULL, 0, 0.45f);
+
+                Vec3 top_pts[10];
+                int tn = 0;
+                top_pts[tn++] = v3(+es * 0.235f, -0.015f, 0.0f);
+                for (int k = 0; k <= 7; ++k) top_pts[tn++] = pts[k];
+                top_pts[tn++] = v3(-es * 0.235f, -0.015f, 0.0f);
+                build_wire_path(top_pts, tn, 0, 0.015f, 0.020f, tn, 0.028f, frame_col);
+                draw_mesh(&frame_xf, CULL_NONE, 1.52f, NULL, 0);
+                b_anchor = v3(-es * 0.236f, 0.078f, 0.0f);
+                h_anchor = v3(+es * 0.236f, 0.078f, 0.0f);
+            } else if (style == GLASSES_BROWLINE) {
+                /* Clubmaster / Browline: thin metallic silver lower rim + bold thick top brow */
+                Vec3 bot_pts[12];
+                int bn = 0;
+                for (int k = 7; k < npts; ++k) bot_pts[bn++] = pts[k];
+                bot_pts[bn++] = pts[0];
+                build_wire_path(bot_pts, bn, 0, 0.0095f, 0.0095f, bn, 0.020f, metal_col);
+                draw_mesh(&frame_xf, CULL_NONE, 1.50f, NULL, 0);
+
+                Vec3 brow_pts[10];
+                int tn = 0;
+                brow_pts[tn++] = v3(+es * 0.240f, 0.006f, 0.003f);
+                for (int k = 0; k <= 7; ++k) brow_pts[tn++] = v3(pts[k].x, pts[k].y + 0.005f, pts[k].z + 0.003f);
+                brow_pts[tn++] = v3(-es * 0.238f, 0.028f, 0.003f);
+                build_wire_path(brow_pts, tn, 0, 0.020f, 0.024f, tn, 0.036f, frame_col);
+                draw_mesh(&frame_xf, CULL_NONE, 1.53f, NULL, 0);
+
+                Mat4 rivet = mat4_mul(frame_xf, mat4_translate(es * 0.210f, 0.116f, 0.026f));
+                build_box(0.028f, 0.014f, 0.010f, metal_col);
+                draw_mesh(&rivet, CULL_BACK, 1.56f, NULL, 0);
+
+                b_anchor = v3(-es * 0.236f, 0.072f, 0.0f);
+                h_anchor = v3(+es * 0.238f, 0.088f, 0.0f);
+            } else {
+                /* GLASSES_RIMLESS: crystal beveled edge + metal mounting brackets */
+                build_wire_path(pts, npts, 1, 0.008f, 0.008f, npts, 0.016f, RGBX(0xdce7f5));
+                draw_mesh_ex(&frame_xf, CULL_NONE, 1.48f, NULL, 0, 0.50f);
+
+                b_anchor = v3(-es * 0.234f, 0.048f, 0.0f);
+                h_anchor = v3(+es * 0.236f, 0.048f, 0.0f);
+
+                /* Metallic endpiece & inner bridge mount brackets gripping the lens edge */
+                mesh_reset();
+                append_3d_bar(v3(h_anchor.x - es * 0.032f, h_anchor.y, 0.005f),
+                              v3(h_anchor.x + es * 0.016f, h_anchor.y, 0.005f), 0.013f, 0.024f, frame_col, side_col);
+                append_3d_bar(v3(b_anchor.x, b_anchor.y, 0.005f),
+                              v3(b_anchor.x + es * 0.034f, b_anchor.y, 0.005f), 0.012f, 0.024f, frame_col, side_col);
+                draw_mesh(&frame_xf, CULL_NONE, 1.54f, NULL, 0);
+            }
+        }
+
+        /* Tiny subtle glare highlight in upper-outer corner (keeps pupils completely clear) */
+        Mat4 glint = mat4_mul(frame_xf, mat4_mul(mat4_translate(es * 0.11f, 0.085f, 0.012f), mat4_rot_xyz(0, 0, -0.58f)));
+        build_box(0.016f, 0.075f, 0.004f, RGBX(0xf4f9ff));
+        draw_mesh_ex(&glint, CULL_NONE, 1.56f, NULL, 0, 0.28f);
+
+        /* Subtle clear nose pad inside lower inner rim */
+        if (style != GLASSES_ROUND) {
+            Mat4 pad = mat4_mul(frame_xf, mat4_translate(-es * 0.195f, 0.015f, -0.010f));
+            build_box(0.018f, 0.048f, 0.014f, RGBX(0xdbe2ea));
+            draw_mesh_ex(&pad, CULL_BACK, 1.48f, NULL, 0, 0.72f);
+        }
+
+        Vec3 b_w = lens_to_head(es, ex, gy, gz, b_anchor);
+        Vec3 h_w = lens_to_head(es, ex, gy, gz, h_anchor);
+        if (side_i == 0) { bridge_in_l = b_w; hinge_l = h_w; }
+        else             { bridge_in_r = b_w; hinge_r = h_w; }
+
+        /* Connected temple arm: hinge -> gentle curve to side of head -> curved ear tip */
+        Vec3 h_lug  = v3(h_w.x + es * 0.032f, h_w.y, h_w.z - 0.012f);
+        Vec3 h_mid  = v3(es * 0.71f, h_w.y - 0.005f, 0.03f);
+        Vec3 h_tip  = v3(es * 0.69f, h_w.y - 0.075f, -0.15f);
+        uint32_t lug_col = (style == GLASSES_BROWLINE) ? metal_col : frame_col;
+        mesh_reset();
+        append_3d_bar(h_w, h_lug, 0.013f, 0.026f, lug_col, scale_col(lug_col, 0.82f));
+        append_3d_bar(h_lug, h_mid, 0.012f, 0.024f, arm_col, side_col);
+        append_3d_bar(h_mid, h_tip, 0.014f, 0.026f, accent_col, accent_col);
+        draw_mesh(head_xf, CULL_NONE, 1.46f, NULL, 0);
     }
+
+    /* Continuous 3-segment arched nose bridge connecting exact inner rims of both lenses */
+    Vec3 mid = v3(0.0f, (bridge_in_l.y + bridge_in_r.y) * 0.5f + (style == GLASSES_HALF_BOTTOM ? 0.018f : 0.012f),
+                  (bridge_in_l.z + bridge_in_r.z) * 0.5f + 0.026f);
+    Vec3 bpts[3] = { bridge_in_l, mid, bridge_in_r };
+    uint32_t bridge_col = (style == GLASSES_BROWLINE) ? metal_col : frame_col;
+    float bridge_r = (style == GLASSES_BROWLINE) ? 0.011f : 0.013f;
+    build_wire_path(bpts, 3, 0, bridge_r, bridge_r, 3, 0.024f, bridge_col);
+    draw_mesh(head_xf, CULL_NONE, 1.54f, NULL, 0);
+    (void)hinge_l; (void)hinge_r;
+}
+
+static void draw_eyewear(const Mat4 *head_xf, const MisoState *s, float eye_y, float eye_spread) {
+    if (s->opts.glasses_style != GLASSES_NONE && s->glasses_t < 0.90f) {
+        draw_eyewear_instance(head_xf, s->opts.glasses_style, s->opts.glasses_color, eye_y, eye_spread, 1.0f);
+    }
+    if (s->glasses_t > 0.02f) {
+        draw_eyewear_instance(head_xf, GLASSES_SUNGLASSES, GCOL_BLACK, eye_y, eye_spread, s->glasses_t);
+    }
+}
+
+void miso_render_trim(int free_cache) {
+    if (free_cache) {
+        for (int i = 0; i < GLYPH_CACHE_MAX; ++i) {
+            if (g.glyph_cache[i].alpha) {
+                free(g.glyph_cache[i].alpha);
+                g.glyph_cache[i].alpha = NULL;
+                g.glyph_cache[i].text[0] = 0;
+                g.glyph_cache[i].font_px = 0;
+            }
+        }
+        g.glyph_count = 0;
+        g.glyph_next = 0;
+        free(g.rec_verts);   g.rec_verts = NULL;   g.rec_vcap = g.rec_vcount = 0;
+        free(g.rec_indices); g.rec_indices = NULL; g.rec_icap = g.rec_icount = 0;
+        free(g.batches);     g.batches = NULL;     g.batch_cap = g.batch_count = 0;
+    }
+}
+
+void miso_render_shutdown(void) {
+    miso_render_trim(1);
+    free(g.color);      g.color = NULL;
+    free(g.depth);      g.depth = NULL;
+    free(g.alpha_copy); g.alpha_copy = NULL;
+    g.rw = g.rh = g.band_h = g.out_w = g.out_h = 0;
 }
 
 /* --- Main scene render --- */
 void miso_render_scene(uint32_t *destination, int width, int height, const MisoState *s, uint64_t now) {
     int rw = width * 2;
     int rh = height * 2;
-    if (g.rw != rw || g.rh != rh) {
+    int band_h = rh < BAND_SSAA_H ? rh : BAND_SSAA_H;
+    if (g.rw != rw || g.band_h != band_h) {
         free(g.color);
         free(g.depth);
-        g.color = (uint32_t *)malloc((size_t)rw * (size_t)rh * sizeof(uint32_t));
-        g.depth = (float *)malloc((size_t)rw * (size_t)rh * sizeof(float));
-        g.rw = rw;
-        g.rh = rh;
+        g.color = (uint32_t *)malloc((size_t)rw * (size_t)band_h * sizeof(uint32_t));
+        g.depth = (uint16_t *)malloc((size_t)rw * (size_t)band_h * sizeof(uint16_t));
+        g.band_h = band_h;
     }
+    g.rw = rw;
+    g.rh = rh;
     if (g.out_w != width || g.out_h != height) {
         free(g.alpha_copy);
         g.alpha_copy = (uint8_t *)malloc((size_t)width * (size_t)height);
@@ -1400,8 +1928,10 @@ void miso_render_scene(uint32_t *destination, int width, int height, const MisoS
     uint32_t shut_l = coat->shut;
     uint32_t shut_r = coat->shut;
 
-    memset(g.color, 0, (size_t)rw * (size_t)rh * sizeof(uint32_t));
-    for (int i = 0, n = rw * rh; i < n; ++i) g.depth[i] = 1e30f;
+    g.rec_vcount = 0;
+    g.rec_icount = 0;
+    g.batch_count = 0;
+    if (++g.frame_id == 0) g.frame_id = 1;
 
     setup_camera(s->spin, rw, rh);
 
@@ -1431,48 +1961,73 @@ void miso_render_scene(uint32_t *destination, int width, int height, const MisoS
         0, 0, 0, 1
     }};
 
-    /* 1. Keyboard */
+    /* 1. Keyboard: pure 2-tier sculpted housing, recessed switch plate, and tapered mechanical keycaps */
     float bx = s->opts.left_mouse ? 0.2825f : -0.2825f;
     if (s->opts.show_keyboard) {
-        Mat4 kb_base = mat4_translate(bx, -jolt, 0.92f + 2.5f * 0.18f);
-        build_rounded_slab(15.0f * 0.18f + 0.20f, 5.0f * 0.18f + 0.20f, 0.11f, 0.10f, RGBX(0x22231f), RGBX(0x1b1c18));
-        draw_mesh(&kb_base, CULL_BACK, 0.0f, NULL, 0);
+        Mat4 kb_base = mat4_translate(bx, -jolt, 1.358f);
+        build_chamfer_slab(2.94f, 1.04f, 0.11f, 2.86f, 0.99f, 0.095f, -0.004f, 0.102f,
+                           RGBX(0x282a25), RGBX(0x1f211c));
+        draw_mesh(&kb_base, CULL_BACK, 0.0f, NULL, 1);
+
+        Mat4 kb_well = mat4_translate(bx, 0.056f - jolt, 1.362f);
+        build_chamfer_slab(2.74f, 0.89f, 0.05f, 2.74f, 0.89f, 0.05f, 0.0f, 0.022f,
+                           RGBX(0x141512), RGBX(0x141512));
+        draw_mesh(&kb_well, CULL_BACK, 0.05f, NULL, 0);
 
         const MisoKeyDef *kdefs = miso_key_defs();
-        uint32_t glow_col = RGBX(0xb9d36b);
+        uint32_t glow_col = RGBX(0xb8d668);
         for (int k = 0; k < MISO_KEY_COUNT; ++k) {
             const MisoKeyDef *kd = &kdefs[k];
-            uint32_t base_col = kd->kind == KEY_ACCENT ? RGBX(0xf2b25c) :
-                               (kd->kind == KEY_MOD ? RGBX(0xe3dfce) : RGBX(0xfbfbf3));
+            uint32_t base_col = kd->kind == KEY_ACCENT ? RGBX(0xf4b35b) :
+                               (kd->kind == KEY_MOD ? RGBX(0xe8e5da) : RGBX(0xfcfbf6));
             uint32_t top_col = lerp_col(base_col, glow_col, s->keys[k].glow);
-            uint32_t side_col = scale_col(top_col, 0.87f);
-            float ky = 0.055f - (s->keys[k].down ? 0.045f : 0.0f) - jolt;
-            float kw = kd->width * 0.18f - 0.03f;
-            float kd_z = 0.18f - 0.03f;
+            float ky = 0.058f - (s->keys[k].down ? 0.044f : 0.0f) - jolt;
+            float kw = kd->width * 0.18f - 0.028f;
+            float kd_z = 0.18f - 0.028f;
+            float top_w = kw - 0.036f;
+            float top_d = kd_z - 0.040f;
+            if (top_w < 0.06f) top_w = kw * 0.72f;
+            if (top_d < 0.06f) top_d = kd_z * 0.72f;
             Mat4 km = mat4_translate(bx + kd->ox, ky, kd->z);
-            build_rounded_slab(kw, kd_z, 0.035f, 0.09f, top_col, side_col);
-            draw_mesh(&km, CULL_BACK, 0.0f, NULL, 0);
+            build_chamfer_slab(kw, kd_z, 0.030f, top_w, top_d, 0.022f, -0.005f, 0.092f,
+                               top_col, top_col);
+            draw_mesh(&km, CULL_BACK, 0.12f, NULL, 1);
 
             if (s->opts.show_cap_letters) {
                 const wchar_t *klabel = s->key_labels[k][0] ? s->key_labels[k] : kd->label;
+                if (kd->scan == 0x39 && !kd->extended) klabel = L"\x2014"; /* clean minimalist spacebar dash */
+                else if (!kd->printable && kd->scan == 0x0e) klabel = L"\x2190";
+                else if (!kd->printable && kd->scan == 0x0f) klabel = L"TAB";
+                else if (!kd->printable && kd->scan == 0x3a) klabel = L"CAPS";
+                else if (!kd->printable && kd->scan == 0x1c) klabel = L"ENTER";
+                else if (!kd->printable && (kd->scan == 0x2a || kd->scan == 0x36)) klabel = L"SHIFT";
+                else if (!kd->printable && kd->scan == 0x1d) klabel = L"CTRL";
+                else if (!kd->printable && (kd->scan == 0x5b || kd->scan == 0x5c)) klabel = L"WIN";
+                else if (!kd->printable && kd->scan == 0x38) klabel = L"ALT";
+
                 uint8_t *ga = NULL;
                 int gw = 0, gh = 0;
-                int fpx = wcslen(klabel) > 2 ? 12 : 18;
-                if (get_glyph_bitmap(klabel, fpx, &ga, &gw, &gh)) {
-                    float pw = kw * 0.76f;
-                    float ph = kd_z * 0.76f;
+                int fpx = 22;
+                if (get_glyph_bitmap_ex(klabel, fpx, 1, &ga, &gw, &gh)) {
+                    float avail_w = top_w * (wcslen(klabel) > 1 ? 0.80f : 0.70f);
+                    float avail_h = top_d * 0.62f;
                     float aspect_g = (float)gw / (float)(gh > 0 ? gh : 1);
-                    if (pw / ph > aspect_g) pw = ph * aspect_g;
-                    else ph = pw / aspect_g;
+                    float pw = avail_h * aspect_g;
+                    float ph = avail_h;
+                    if (pw > avail_w) {
+                        pw = avail_w;
+                        ph = pw / aspect_g;
+                    }
                     float hx = pw * 0.5f, hz = ph * 0.5f;
                     mesh_reset();
-                    add_v(v3( hx, 0.091f,  hz), 0.0f, 0.0f, 0);
-                    add_v(v3(-hx, 0.091f,  hz), 1.0f, 0.0f, 0);
-                    add_v(v3(-hx, 0.091f, -hz), 1.0f, 1.0f, 0);
-                    add_v(v3( hx, 0.091f, -hz), 0.0f, 1.0f, 0);
+                    add_v(v3(-hx, 0.0935f, -hz - 0.005f), 0.0f, 0.0f, 0);
+                    add_v(v3( hx, 0.0935f, -hz - 0.005f), 1.0f, 0.0f, 0);
+                    add_v(v3( hx, 0.0935f,  hz - 0.005f), 1.0f, 1.0f, 0);
+                    add_v(v3(-hx, 0.0935f,  hz - 0.005f), 0.0f, 1.0f, 0);
                     add_tri(0, 1, 2);
                     add_tri(0, 2, 3);
-                    draw_mesh_cap(&km, CULL_NONE, 0.25f, ga, gw, gh, RGBX(0x4a473e));
+                    uint32_t ink = kd->kind == KEY_ACCENT ? RGBX(0x523714) : RGBX(0x4c483f);
+                    draw_mesh_cap(&km, CULL_NONE, 0.28f, ga, gw, gh, ink);
                 }
             }
         }
@@ -1678,7 +2233,8 @@ void miso_render_scene(uint32_t *destination, int width, int height, const MisoS
         uint32_t iris_col = side_i == 0 ? eye_l : eye_r;
         uint32_t shut_col = side_i == 0 ? shut_l : shut_r;
         float cur_eh = eh * lerpf(1.0f, is_happy_lid ? 0.7f : 0.3f, smoothstepf(0.0f, 0.8f, lid));
-        float cur_ey = eye_y + (ldir * cur_eh * (is_happy_lid ? 0.84f : 0.7f) - eh) * smoothstepf(0.35f, 0.7f, lid);
+        float close_drop = is_happy_lid ? (ldir * cur_eh * 0.42f - eh * 0.32f) : (ldir * cur_eh * 0.7f - eh * 0.56f);
+        float cur_ey = eye_y + close_drop * smoothstepf(0.35f, 0.7f, lid);
         float iris_w = ew * (is_shut ? (is_happy_lid ? 0.8f : 0.92f) : 1.0f);
         build_head_decal(es * ex, cur_ey, iris_w, cur_eh, es * eye_tilt, 0.008f, is_shut ? shut_col : iris_col);
         draw_mesh(&head_xf, CULL_NONE, 0.5f, NULL, 0);
@@ -1758,33 +2314,49 @@ void miso_render_scene(uint32_t *destination, int width, int height, const MisoS
         }
     }
 
-    /* Privacy black sunglasses */
-    draw_sunglasses(&head_xf, s->glasses_t, eye_y, eye_spread);
+    /* Wearable glasses & privacy shades */
+    draw_eyewear(&head_xf, s, eye_y, eye_spread);
 
-    /* 6. Resolve 2x2 SSAA down to premultiplied BGRA output */
-    for (int y = 0; y < height; ++y) {
-        const uint32_t *r0 = g.color + (y * 2) * rw;
-        const uint32_t *r1 = r0 + rw;
-        uint32_t *out = destination + y * width;
-        uint8_t *ac = g.alpha_copy + y * width;
-        for (int x = 0; x < width; ++x) {
-            uint32_t p00 = r0[x * 2], p10 = r0[x * 2 + 1], p01 = r1[x * 2], p11 = r1[x * 2 + 1];
-            unsigned a00 = p00 >> 24, a10 = p10 >> 24, a01 = p01 >> 24, a11 = p11 >> 24;
-            unsigned a_sum = a00 + a10 + a01 + a11;
-            if (a_sum == 0) {
-                out[x] = 0;
-                ac[x] = 0;
-                continue;
+    /* 6. Banded 2x2 SSAA rasterization & resolve down to premultiplied BGRA output */
+    for (int oy0 = 0; oy0 < height; oy0 += BAND_OUT_H) {
+        int oy1 = oy0 + BAND_OUT_H;
+        if (oy1 > height) oy1 = height;
+        int sy0 = oy0 * 2;
+        int sy1 = oy1 * 2 - 1;
+        int band_rows = (oy1 - oy0) * 2;
+
+        memset(g.color, 0, (size_t)rw * (size_t)band_rows * sizeof(uint32_t));
+        memset(g.depth, 0xFF, (size_t)rw * (size_t)band_rows * sizeof(uint16_t));
+        for (int bi = 0; bi < g.batch_count; ++bi) {
+            const DrawBatch *b = &g.batches[bi];
+            if (b->max_y < sy0 || b->min_y > sy1) continue;
+            raster_batch_band(b, rw, sy0, sy1);
+        }
+
+        for (int y = oy0; y < oy1; ++y) {
+            const uint32_t *r0 = g.color + ((y - oy0) * 2) * rw;
+            const uint32_t *r1 = r0 + rw;
+            uint32_t *out = destination + y * width;
+            uint8_t *ac = g.alpha_copy + y * width;
+            for (int x = 0; x < width; ++x) {
+                uint32_t p00 = r0[x * 2], p10 = r0[x * 2 + 1], p01 = r1[x * 2], p11 = r1[x * 2 + 1];
+                unsigned a00 = p00 >> 24, a10 = p10 >> 24, a01 = p01 >> 24, a11 = p11 >> 24;
+                unsigned a_sum = a00 + a10 + a01 + a11;
+                if (a_sum == 0) {
+                    out[x] = 0;
+                    ac[x] = 0;
+                    continue;
+                }
+                unsigned r = (((p00 >> 16) & 255u) * a00 + ((p10 >> 16) & 255u) * a10 +
+                              ((p01 >> 16) & 255u) * a01 + ((p11 >> 16) & 255u) * a11 + 510u) / 1020u;
+                unsigned gr = (((p00 >> 8) & 255u) * a00 + ((p10 >> 8) & 255u) * a10 +
+                               ((p01 >> 8) & 255u) * a01 + ((p11 >> 8) & 255u) * a11 + 510u) / 1020u;
+                unsigned bl = ((p00 & 255u) * a00 + (p10 & 255u) * a10 +
+                               (p01 & 255u) * a01 + (p11 & 255u) * a11 + 510u) / 1020u;
+                unsigned a = (a_sum + 2u) >> 2;
+                out[x] = (a << 24) | (r << 16) | (gr << 8) | bl;
+                ac[x] = (uint8_t)a;
             }
-            unsigned r = (((p00 >> 16) & 255u) * a00 + ((p10 >> 16) & 255u) * a10 +
-                          ((p01 >> 16) & 255u) * a01 + ((p11 >> 16) & 255u) * a11 + 510u) / 1020u;
-            unsigned gr = (((p00 >> 8) & 255u) * a00 + ((p10 >> 8) & 255u) * a10 +
-                           ((p01 >> 8) & 255u) * a01 + ((p11 >> 8) & 255u) * a11 + 510u) / 1020u;
-            unsigned bl = ((p00 & 255u) * a00 + (p10 & 255u) * a10 +
-                           (p01 & 255u) * a01 + (p11 & 255u) * a11 + 510u) / 1020u;
-            unsigned a = (a_sum + 2u) >> 2;
-            out[x] = (a << 24) | (r << 16) | (gr << 8) | bl;
-            ac[x] = (uint8_t)a;
         }
     }
 
@@ -1795,7 +2367,7 @@ void miso_render_scene(uint32_t *destination, int width, int height, const MisoS
     float rim_strength = coat->pale ? 0.72f : 1.0f;
     static const int ox[8] = { 1, 1, 0, -1, -1, -1, 0, 1 };
     static const int oy[8] = { 0, 1, 1, 1, 0, -1, -1, -1 };
-    int step = width >= 380 ? 2 : 1;
+    int wide_rim = width >= 380;
     for (int y = 0; y < height; ++y) {
         for (int x = 0; x < width; ++x) {
             uint32_t c = destination[y * width + x];
@@ -1803,10 +2375,17 @@ void miso_render_scene(uint32_t *destination, int width, int height, const MisoS
             if (ca == 255) continue;
             unsigned max_a = 0;
             for (int d = 0; d < 8; ++d) {
-                int nx = x + ox[d] * step, ny = y + oy[d] * step;
+                int nx = x + ox[d], ny = y + oy[d];
                 if (nx >= 0 && nx < width && ny >= 0 && ny < height) {
                     unsigned na = g.alpha_copy[ny * width + nx];
                     if (na > max_a) max_a = na;
+                }
+                if (wide_rim) {
+                    int nx2 = x + ox[d] * 2, ny2 = y + oy[d] * 2;
+                    if (nx2 >= 0 && nx2 < width && ny2 >= 0 && ny2 < height) {
+                        unsigned na2 = (unsigned)(g.alpha_copy[ny2 * width + nx2] * 220u / 255u);
+                        if (na2 > max_a) max_a = na2;
+                    }
                 }
             }
             if (max_a == 0) continue;

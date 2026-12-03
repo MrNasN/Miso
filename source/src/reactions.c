@@ -56,6 +56,33 @@ static const wchar_t *const EYE_NAMES[EYE_COUNT] = {
     L"Odd-eyed (Green & Blue)"
 };
 
+static const wchar_t *const GLASSES_STYLE_NAMES[GLASSES_STYLE_COUNT] = {
+    L"None (No glasses)",
+    L"Classic full-rim",
+    L"Top half-rim",
+    L"Under-rim (Bottom)",
+    L"Rimless (Clear)",
+    L"Round wire",
+    L"Sunglasses",
+    L"Browline (Clubmaster)"
+};
+
+static const wchar_t *const GLASSES_COLOR_NAMES[GCOL_COUNT] = {
+    L"Matte black",
+    L"Gunmetal gray",
+    L"Silver",
+    L"Gold",
+    L"Rose gold",
+    L"Tortoiseshell",
+    L"Espresso brown",
+    L"Navy blue",
+    L"Sky blue",
+    L"Sakura pink",
+    L"Crimson red",
+    L"Mint teal",
+    L"Pearl white"
+};
+
 /* 60% ANSI layout matching the cat's perspective (col 0 is +X screen-right). */
 static const MisoKeyDef KEY_DEFS[MISO_KEY_COUNT] = {
     /* Row 0 (indices 0..13) */
@@ -166,10 +193,22 @@ const wchar_t *miso_eye_name(int eye_color) {
     return EYE_NAMES[eye_color];
 }
 
+const wchar_t *miso_glasses_style_name(int style) {
+    if (style < 0 || style >= GLASSES_STYLE_COUNT) return GLASSES_STYLE_NAMES[0];
+    return GLASSES_STYLE_NAMES[style];
+}
+
+const wchar_t *miso_glasses_color_name(int color) {
+    if (color < 0 || color >= GCOL_COUNT) return GLASSES_COLOR_NAMES[0];
+    return GLASSES_COLOR_NAMES[color];
+}
+
 void miso_default_options(MisoOptions *opts) {
     memset(opts, 0, sizeof(*opts));
     opts->coat = COAT_TUXEDO;
     opts->eye_color = EYE_DEFAULT;
+    opts->glasses_style = GLASSES_NONE;
+    opts->glasses_color = GCOL_BLACK;
     opts->show_keyboard = 1;
     opts->show_mouse = 1;
     opts->left_mouse = 1;

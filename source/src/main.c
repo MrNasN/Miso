@@ -11,6 +11,7 @@
 #include <uiautomation.h>
 #include <wchar.h>
 #include <string.h>
+#include <math.h>
 #include "miso.h"
 
 static const WCHAR CLASS_NAME[] = L"MisoDesktopOverlay";
@@ -20,6 +21,7 @@ static const WCHAR SETTINGS_VALUE[] = L"WindowSettings";
 #define SETTINGS_MAGIC_V2 0x4D495332u
 #define SETTINGS_MAGIC_V3 0x4D495333u
 #define SETTINGS_MAGIC_V4 0x4D495334u
+#define SETTINGS_MAGIC_V5 0x4D495335u
 
 enum {
     TIMER_ID = 1,
@@ -48,9 +50,11 @@ enum {
     CMD_TOGGLE_SAYINGS,
     CMD_SAY_HELLO,
     CMD_OPEN_TELEGRAM,
-    CMD_SLEEP_BASE = 50,
-    CMD_EYE_BASE = 70,
-    CMD_COAT_BASE = 100
+    CMD_SLEEP_BASE = 60,
+    CMD_EYE_BASE = 80,
+    CMD_COAT_BASE = 110,
+    CMD_GSTYLE_BASE = 160,
+    CMD_GCOL_BASE = 190
 };
 
 static const uint64_t SLEEP_DURATIONS[5] = { 20000, 60000, 120000, 300000, 0 };
@@ -120,6 +124,30 @@ typedef struct {
     int32_t show_name;
     WCHAR cat_name[MISO_NAME_MAX];
     int32_t show_sayings;
+} SettingsV4;
+
+typedef struct {
+    uint32_t magic;
+    int32_t x;
+    int32_t y;
+    int32_t size;
+    int32_t coat;
+    int32_t eye_color;
+    int32_t show_keyboard;
+    int32_t show_mouse;
+    int32_t left_mouse;
+    int32_t show_chips;
+    int32_t show_cap_letters;
+    int32_t follow_cursor;
+    int32_t sleep_idx;
+    int32_t sound_enabled;
+    int32_t auto_password;
+    int32_t privacy_style;
+    int32_t show_name;
+    WCHAR cat_name[MISO_NAME_MAX];
+    int32_t show_sayings;
+    int32_t glasses_style;
+    int32_t glasses_color;
 } Settings;
 
 typedef struct {
@@ -152,12 +180,17 @@ static struct {
     HANDLE pw_wake_event;
     volatile LONG pw_stopping;
     volatile LONG pw_detected;
+    volatile LONG pw_armed;
     HWND last_fg;
     uint64_t last_trim_ms;
+    uint64_t last_zcheck_ms;
+    int trim_stage;
     int was_asleep;
+    int in_modal;
 } app;
 
 static void trim_working_set(void) {
+    HeapCompact(GetProcessHeap(), 0);
     SetProcessWorkingSetSize(GetCurrentProcess(), (SIZE_T)-1, (SIZE_T)-1);
 }
 
@@ -199,6 +232,8 @@ static void apply_options_from_settings(void) {
     MisoOptions *o = &app.state.opts;
     o->coat = (app.settings.coat >= 0 && app.settings.coat < COAT_COUNT) ? app.settings.coat : COAT_TUXEDO;
     o->eye_color = (app.settings.eye_color >= 0 && app.settings.eye_color < EYE_COUNT) ? app.settings.eye_color : EYE_DEFAULT;
+    o->glasses_style = (app.settings.glasses_style >= 0 && app.settings.glasses_style < GLASSES_STYLE_COUNT) ? app.settings.glasses_style : GLASSES_NONE;
+    o->glasses_color = (app.settings.glasses_color >= 0 && app.settings.glasses_color < GCOL_COUNT) ? app.settings.glasses_color : GCOL_BLACK;
     o->show_keyboard = app.settings.show_keyboard != 0;
     o->show_mouse = app.settings.show_mouse != 0;
     o->left_mouse = app.settings.left_mouse != 0;
@@ -222,7 +257,7 @@ static void apply_options_from_settings(void) {
 
 static void default_settings(void) {
     memset(&app.settings, 0, sizeof(app.settings));
-    app.settings.magic = SETTINGS_MAGIC_V4;
+    app.settings.magic = SETTINGS_MAGIC_V5;
     app.settings.x = INT32_MIN;
     app.settings.y = 0;
     app.settings.size = CMD_SIZE_MEDIUM;
@@ -241,6 +276,8 @@ static void default_settings(void) {
     app.settings.show_name = 1;
     wcscpy(app.settings.cat_name, L"Miso");
     app.settings.show_sayings = 1;
+    app.settings.glasses_style = GLASSES_NONE;
+    app.settings.glasses_color = GCOL_BLACK;
 }
 
 static void load_settings(void) {
@@ -274,12 +311,24 @@ static void load_settings(void) {
         const SettingsV3 *v3 = (const SettingsV3 *)&buf;
         if (v3->size >= CMD_SIZE_SMALL && v3->size <= CMD_SIZE_LARGE) {
             memcpy(&app.settings, v3, sizeof(SettingsV3));
-            app.settings.magic = SETTINGS_MAGIC_V4;
+            app.settings.magic = SETTINGS_MAGIC_V5;
             app.settings.cat_name[MISO_NAME_MAX - 1] = 0;
             if (!app.settings.cat_name[0]) wcscpy(app.settings.cat_name, L"Miso");
             app.settings.show_sayings = 1;
+            app.settings.glasses_style = GLASSES_NONE;
+            app.settings.glasses_color = GCOL_BLACK;
         }
-    } else if (status == ERROR_SUCCESS && size == sizeof(Settings) && buf.magic == SETTINGS_MAGIC_V4) {
+    } else if (status == ERROR_SUCCESS && size == sizeof(SettingsV4) && buf.magic == SETTINGS_MAGIC_V4) {
+        const SettingsV4 *v4 = (const SettingsV4 *)&buf;
+        if (v4->size >= CMD_SIZE_SMALL && v4->size <= CMD_SIZE_LARGE) {
+            memcpy(&app.settings, v4, sizeof(SettingsV4));
+            app.settings.magic = SETTINGS_MAGIC_V5;
+            app.settings.cat_name[MISO_NAME_MAX - 1] = 0;
+            if (!app.settings.cat_name[0]) wcscpy(app.settings.cat_name, L"Miso");
+            app.settings.glasses_style = GLASSES_NONE;
+            app.settings.glasses_color = GCOL_BLACK;
+        }
+    } else if (status == ERROR_SUCCESS && size == sizeof(Settings) && buf.magic == SETTINGS_MAGIC_V5) {
         if (buf.size >= CMD_SIZE_SMALL && buf.size <= CMD_SIZE_LARGE) {
             app.settings = buf;
             app.settings.cat_name[MISO_NAME_MAX - 1] = 0;
@@ -292,7 +341,7 @@ static void load_settings(void) {
 static void save_settings(HWND window) {
     RECT rect;
     if (GetWindowRect(window, &rect)) {
-        app.settings.magic = SETTINGS_MAGIC_V4;
+        app.settings.magic = SETTINGS_MAGIC_V5;
         app.settings.x = rect.left;
         app.settings.y = rect.top;
         RegSetKeyValueW(HKEY_CURRENT_USER, SETTINGS_KEY, SETTINGS_VALUE, REG_BINARY, &app.settings, sizeof(app.settings));
@@ -583,6 +632,9 @@ static DWORD WINAPI password_thread_proc(LPVOID param) {
             int fast_res = check_focused_password_win32(fg, focus_hw, cls);
             if (fast_res >= 0) {
                 last_det = fast_res;
+            } else if (!InterlockedCompareExchange(&app.pw_armed, 0, 0)) {
+                /* Defer COM/UIAutomation DLLs until real user click or keystroke arrives. */
+                last_det = 0;
             } else {
                 if (!uia && !uia_failed) {
                     if (!ole32) ole32 = LoadLibraryW(L"ole32.dll");
@@ -626,16 +678,80 @@ static int clamp_int(int value, int lower, int upper) {
 static RECT work_area(HMONITOR monitor) {
     MONITORINFO info = {0};
     info.cbSize = sizeof(info);
-    if (GetMonitorInfoW(monitor, &info)) return info.rcWork;
+    if (monitor && GetMonitorInfoW(monitor, &info) &&
+        (info.rcWork.right - info.rcWork.left) >= 120 &&
+        (info.rcWork.bottom - info.rcWork.top) >= 120) {
+        return info.rcWork;
+    }
     RECT rect = { 0, 0, 1024, 768 };
     SystemParametersInfoW(SPI_GETWORKAREA, 0, &rect, 0);
     return rect;
 }
 
 static void move_pet(HWND window, int x, int y, RECT area) {
+    if (area.right - area.left < 120 || area.bottom - area.top < 120) return;
     x = clamp_int(x, area.left, area.right - app.surface.width);
     y = clamp_int(y, area.top, area.bottom - app.surface.height);
     SetWindowPos(window, HWND_TOPMOST, x, y, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+}
+
+static void ensure_visible_topmost(HWND window, uint64_t now) {
+    if (!app.ready || app.in_modal || app.dragging || !window) return;
+    if (now && app.last_zcheck_ms && (now - app.last_zcheck_ms) < 450) return;
+    app.last_zcheck_ms = now ? now : GetTickCount64();
+
+    if (!(GetWindowLongPtrW(window, GWL_STYLE) & WS_VISIBLE)) {
+        ShowWindow(window, SW_SHOWNOACTIVATE);
+    }
+    LONG_PTR ex = GetWindowLongPtrW(window, GWL_EXSTYLE);
+    if (!(ex & WS_EX_LAYERED)) {
+        SetWindowLongPtrW(window, GWL_EXSTYLE, ex | WS_EX_LAYERED);
+        ex |= WS_EX_LAYERED;
+    }
+
+    RECT wr = {0};
+    if (GetWindowRect(window, &wr)) {
+        RECT area = work_area(MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST));
+        int sw = app.surface.width, sh = app.surface.height;
+        int ww = wr.right - wr.left, wh = wr.bottom - wr.top;
+        if ((area.right - area.left) >= 120 && (area.bottom - area.top) >= 120 &&
+            (wr.right <= area.left + 16 || wr.left >= area.right - 16 ||
+             wr.bottom <= area.top + 16 || wr.top >= area.bottom - 16 ||
+             ww != sw || wh != sh)) {
+            int nx = clamp_int(wr.left, area.left, area.right - sw);
+            int ny = clamp_int(wr.top, area.top, area.bottom - sh);
+            SetWindowPos(window, HWND_TOPMOST, nx, ny, sw, sh,
+                         SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_SHOWWINDOW);
+            return;
+        }
+    }
+
+    int need_raise = !(ex & WS_EX_TOPMOST);
+    if (!need_raise) {
+        HWND cur = window;
+        for (int hops = 0; hops < 48; ++hops) {
+            cur = GetWindow(cur, GW_HWNDPREV);
+            if (!cur) break;
+            if (!IsWindowVisible(cur)) continue;
+            RECT cr = {0};
+            if (!GetWindowRect(cur, &cr) || cr.right <= cr.left || cr.bottom <= cr.top) continue;
+            LONG_PTR cex = GetWindowLongPtrW(cur, GWL_EXSTYLE);
+            if (!(cex & WS_EX_TOPMOST)) {
+                need_raise = 1;
+                break;
+            }
+            WCHAR ccls[32] = {0};
+            GetClassNameW(cur, ccls, 32);
+            if (wcscmp(ccls, L"WorkerW") == 0 || wcscmp(ccls, L"Progman") == 0) {
+                need_raise = 1;
+                break;
+            }
+        }
+    }
+    if (need_raise) {
+        SetWindowPos(window, HWND_TOPMOST, 0, 0, 0, 0,
+                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_SHOWWINDOW);
+    }
 }
 
 static void release_surface(Surface *surface) {
@@ -738,6 +854,17 @@ static int draw_frame(HWND window) {
     POINT source = {0, 0};
     BLENDFUNCTION blend = { AC_SRC_OVER, 0, 255, AC_SRC_ALPHA };
     BOOL drawn = UpdateLayeredWindow(window, NULL, NULL, &size, app.surface.dc, &source, 0, &blend, ULW_ALPHA);
+    if (!drawn && app.ready) {
+        LONG_PTR ex = GetWindowLongPtrW(window, GWL_EXSTYLE);
+        if (!(ex & WS_EX_LAYERED)) SetWindowLongPtrW(window, GWL_EXSTYLE, ex | WS_EX_LAYERED);
+        app.surface.width = 0;
+        if (size_surface(window)) {
+            miso_render_scene(app.surface.pixels, app.surface.width, app.surface.height, &app.state, now);
+            size = (SIZE){ app.surface.width, app.surface.height };
+            drawn = UpdateLayeredWindow(window, NULL, NULL, &size, app.surface.dc, &source, 0, &blend, ULW_ALPHA);
+        }
+    }
+    ensure_visible_topmost(window, now);
 
     int next_ms = miso_recommended_interval_ms(&app.state, now);
     if (next_ms != app.timer_ms) {
@@ -747,12 +874,19 @@ static int draw_frame(HWND window) {
 
     int is_asleep = (app.state.sleep_at_ms && now > app.state.sleep_at_ms);
     if (is_asleep && !app.was_asleep) {
+        miso_render_trim(1);
         trim_working_set();
         app.last_trim_ms = now;
-    } else if (!app.last_trim_ms && now - app.state.started_at >= 2000) {
+    } else if (app.trim_stage == 0 && now - app.state.started_at >= 1800) {
         trim_working_set();
         app.last_trim_ms = now;
-    } else if (next_ms >= 45 && app.last_trim_ms && now - app.last_trim_ms >= 25000) {
+        app.trim_stage = 1;
+    } else if (app.trim_stage == 1 && next_ms >= 28 && now - app.state.started_at >= 5200) {
+        miso_render_trim(1);
+        trim_working_set();
+        app.last_trim_ms = now;
+        app.trim_stage = 2;
+    } else if (next_ms >= 45 && app.last_trim_ms && now - app.last_trim_ms >= 15000) {
         trim_working_set();
         app.last_trim_ms = now;
     }
@@ -793,6 +927,7 @@ static void read_input(HRAWINPUT handle) {
                 /* Only trigger password UIA recheck on navigation/Tab/Enter or printable keys, never Shift/Alt/Win. */
                 if (!is_special_non_char(key.MakeCode, ext) ||
                     key.VKey == VK_TAB || key.VKey == VK_RETURN) {
+                    InterlockedExchange(&app.pw_armed, 1);
                     if (app.pw_wake_event) SetEvent(app.pw_wake_event);
                 }
             }
@@ -811,6 +946,7 @@ static void read_input(HRAWINPUT handle) {
                       (((btn & RI_MOUSE_MIDDLE_BUTTON_UP) != 0) << 2);
         int wheel = (btn & RI_MOUSE_WHEEL) ? (int)(int16_t)mouse.usButtonData : 0;
         if (down_mask & 1) {
+            InterlockedExchange(&app.pw_armed, 1);
             if (app.pw_wake_event) SetEvent(app.pw_wake_event);
         }
         if (dx || dy || down_mask || up_mask || wheel) {
@@ -921,11 +1057,17 @@ static void open_rename_dialog(HWND owner) {
     add_dlg_item(&p, buf, BS_PUSHBUTTON | WS_TABSTOP, 73, 48, 54, 15, ID_RENAME_RESET, 0x0080, L"Reset");
     add_dlg_item(&p, buf, BS_PUSHBUTTON | WS_TABSTOP, 136, 48, 54, 15, IDCANCEL, 0x0080, L"Cancel");
 
-    if (DialogBoxIndirectParamW(GetModuleHandleW(NULL), (LPCDLGTEMPLATEW)buf, owner, rename_dlg_proc, 0) == IDOK) {
+    app.in_modal = 1;
+    INT_PTR dlg_res = DialogBoxIndirectParamW(GetModuleHandleW(NULL), (LPCDLGTEMPLATEW)buf, owner, rename_dlg_proc, 0);
+    app.in_modal = 0;
+    app.last_zcheck_ms = 0;
+    if (dlg_res == IDOK) {
         apply_options_from_settings();
         SetWindowTextW(owner, cat_title());
         draw_frame(owner);
         save_settings(owner);
+    } else {
+        ensure_visible_topmost(owner, 0);
     }
 }
 
@@ -945,24 +1087,387 @@ static void fit_position(HWND window, int anchor_right) {
     move_pet(window, x, y, area);
 }
 
+enum { OMENU_SWATCH = 1, OMENU_TELEGRAM = 2, OMENU_GLASSES = 3 };
+
+typedef struct {
+    int type;
+    const WCHAR *label;
+    int kind;
+    uint32_t c1, c2, c3;
+} OwnerMenuItem;
+
+static struct {
+    OwnerMenuItem items[80];
+    int count;
+    HFONT font;
+    int dpi;
+} app_menu;
+
+static HFONT create_system_menu_font(int dpi) {
+    NONCLIENTMETRICSW ncm = {0};
+    ncm.cbSize = sizeof(ncm);
+    HMODULE u32 = GetModuleHandleW(L"user32.dll");
+    if (u32) {
+        typedef BOOL (WINAPI *FnSysParamDpi)(UINT, UINT, PVOID, UINT, UINT);
+        FnSysParamDpi fn = (FnSysParamDpi)(void *)GetProcAddress(u32, "SystemParametersInfoForDpi");
+        if (fn && fn(SPI_GETNONCLIENTMETRICS, sizeof(ncm), &ncm, 0, (UINT)dpi)) {
+            return CreateFontIndirectW(&ncm.lfMenuFont);
+        }
+    }
+    if (SystemParametersInfoW(SPI_GETNONCLIENTMETRICS, sizeof(ncm), &ncm, 0)) {
+        return CreateFontIndirectW(&ncm.lfMenuFont);
+    }
+    return CreateFontW(-((12 * dpi) / 96), 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET,
+                       OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+                       DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
+}
+
+static void add_owner_item(HMENU sub, UINT id, int checked, int type, const WCHAR *label,
+                           int kind, uint32_t c1, uint32_t c2, uint32_t c3) {
+    if (app_menu.count >= (int)(sizeof(app_menu.items) / sizeof(app_menu.items[0]))) {
+        AppendMenuW(sub, MF_STRING | (checked ? MF_CHECKED : 0), (uintptr_t)id, label);
+        return;
+    }
+    OwnerMenuItem *it = &app_menu.items[app_menu.count++];
+    it->type = type;
+    it->label = label;
+    it->kind = kind;
+    it->c1 = c1;
+    it->c2 = c2;
+    it->c3 = c3;
+    AppendMenuW(sub, MF_OWNERDRAW | (checked ? MF_CHECKED : 0), (uintptr_t)id, (LPCWSTR)(uintptr_t)it);
+}
+
+static uint32_t lerp_rgb_px(uint32_t bg, uint32_t fg, float a) {
+    if (a <= 0.0f) return bg;
+    if (a >= 1.0f) return fg;
+    unsigned ia = (unsigned)(a * 255.0f + 0.5f), ib = 255u - ia;
+    unsigned r = (((fg >> 16) & 255u) * ia + ((bg >> 16) & 255u) * ib + 127u) / 255u;
+    unsigned g = (((fg >> 8) & 255u) * ia + ((bg >> 8) & 255u) * ib + 127u) / 255u;
+    unsigned b = ((fg & 255u) * ia + (bg & 255u) * ib + 127u) / 255u;
+    return (r << 16) | (g << 8) | b;
+}
+
+static void draw_menu_glyph_dib(HDC hdc, int cx, int cy, int size, COLORREF bg_ref,
+                                int is_heart, int kind, uint32_t c1, uint32_t c2, uint32_t c3) {
+    if (size < 6 || size > 48) return;
+    uint32_t bg = ((uint32_t)GetRValue(bg_ref) << 16) | ((uint32_t)GetGValue(bg_ref) << 8) | (uint32_t)GetBValue(bg_ref);
+    uint32_t bg_lum = ((bg >> 16) & 255u) * 30u + ((bg >> 8) & 255u) * 59u + (bg & 255u) * 11u;
+    uint32_t rim_col = (bg_lum > 12800u) ? 0x626266u : 0xB8B8C0u;
+
+    HDC mdc = CreateCompatibleDC(hdc);
+    if (!mdc) return;
+    BITMAPINFO bmi = {0};
+    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bmi.bmiHeader.biWidth = size;
+    bmi.bmiHeader.biHeight = -size;
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+    void *bits = NULL;
+    HBITMAP bmp = CreateDIBSection(mdc, &bmi, DIB_RGB_COLORS, &bits, NULL, 0);
+    if (!bmp || !bits) {
+        if (bmp) DeleteObject(bmp);
+        DeleteDC(mdc);
+        return;
+    }
+    HGDIOBJ old = SelectObject(mdc, bmp);
+    uint32_t *px = (uint32_t *)bits;
+    float half = (float)size * 0.5f;
+    float rad = half - 1.1f;
+
+    for (int y = 0; y < size; ++y) {
+        for (int x = 0; x < size; ++x) {
+            uint32_t sum_r = 0, sum_g = 0, sum_b = 0;
+            for (int sy = 0; sy < 2; ++sy) {
+                for (int sx = 0; sx < 2; ++sx) {
+                    float fx = ((float)x + ((float)sx + 0.5f) * 0.5f) - half;
+                    float fy = ((float)y + ((float)sy + 0.5f) * 0.5f) - half;
+                    uint32_t sample = bg;
+                    if (is_heart) {
+                        float hx = fx / (half * 0.80f);
+                        float hy = -fy / (half * 0.80f) + 0.14f;
+                        float eq = hx * hx + hy * hy - 0.85f;
+                        float v = eq * eq * eq - hx * hx * hy * hy * hy * 1.15f;
+                        if (v <= 0.0f) sample = 0xE22A42u;
+                    } else {
+                        float d2 = fx * fx + fy * fy;
+                        if (d2 <= rad * rad) {
+                            float inner_r = rad - 1.0f;
+                            if (d2 >= inner_r * inner_r) {
+                                sample = rim_col;
+                            } else if (kind == 1) {
+                                sample = (fx < 0.0f ? c1 : c2) & 0xFFFFFFu;
+                            } else if (kind == 2) {
+                                if (fy < 0.0f && fx < 0.0f) sample = c1 & 0xFFFFFFu;
+                                else if (fy < 0.1f && fx >= 0.0f) sample = c2 & 0xFFFFFFu;
+                                else sample = c3 & 0xFFFFFFu;
+                            } else if (kind == 3) {
+                                float dot_r = inner_r * 0.45f;
+                                sample = ((d2 <= dot_r * dot_r) ? c2 : c1) & 0xFFFFFFu;
+                            } else {
+                                sample = c1 & 0xFFFFFFu;
+                            }
+                        }
+                    }
+                    sum_r += (sample >> 16) & 255u;
+                    sum_g += (sample >> 8) & 255u;
+                    sum_b += sample & 255u;
+                }
+            }
+            px[y * size + x] = ((sum_r >> 2) << 16) | ((sum_g >> 2) << 8) | (sum_b >> 2);
+        }
+    }
+    (void)lerp_rgb_px;
+    BitBlt(hdc, cx - size / 2, cy - size / 2, size, size, mdc, 0, 0, SRCCOPY);
+    SelectObject(mdc, old);
+    DeleteObject(bmp);
+    DeleteDC(mdc);
+}
+
+static void draw_glasses_menu_icon(HDC hdc, int cx, int cy, int w, int h, COLORREF bg_ref, int style, uint32_t col) {
+    if (w < 12 || h < 8 || w > 96 || h > 48) return;
+    uint32_t bg = ((uint32_t)GetRValue(bg_ref) << 16) | ((uint32_t)GetGValue(bg_ref) << 8) | (uint32_t)GetBValue(bg_ref);
+    uint32_t bg_lum = ((bg >> 16) & 255u) * 30u + ((bg >> 8) & 255u) * 59u + (bg & 255u) * 11u;
+    uint32_t fcol = col & 0xFFFFFFu;
+    uint32_t f_lum = ((fcol >> 16) & 255u) * 30u + ((fcol >> 8) & 255u) * 59u + (fcol & 255u) * 11u;
+    /* Ensure frame stays legible against highlighted blue or dark/light menu backgrounds */
+    if ((bg_lum < 12800u && f_lum < 7000u) || (bg_lum > 20000u && f_lum > 21500u)) {
+        fcol = (bg_lum < 12800u) ? 0xEAEAEFu : 0x525258u;
+    }
+
+    HDC mdc = CreateCompatibleDC(hdc);
+    if (!mdc) return;
+    BITMAPINFO bmi = {0};
+    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bmi.bmiHeader.biWidth = w;
+    bmi.bmiHeader.biHeight = -h;
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+    void *bits = NULL;
+    HBITMAP bmp = CreateDIBSection(mdc, &bmi, DIB_RGB_COLORS, &bits, NULL, 0);
+    if (!bmp || !bits) {
+        if (bmp) DeleteObject(bmp);
+        DeleteDC(mdc);
+        return;
+    }
+    HGDIOBJ old = SelectObject(mdc, bmp);
+    uint32_t *px = (uint32_t *)bits;
+
+    for (int y = 0; y < h; ++y) {
+        for (int x = 0; x < w; ++x) {
+            uint32_t sr = 0, sg = 0, sb = 0;
+            for (int sy = 0; sy < 2; ++sy) {
+                for (int sx = 0; sx < 2; ++sx) {
+                    /* Normalized coords: nx in [-1.7, 1.7], ny in [-0.7, 0.7] */
+                    float nx = (((float)x + ((float)sx + 0.5f) * 0.5f) / (float)w - 0.5f) * 3.4f;
+                    float ny = (((float)y + ((float)sy + 0.5f) * 0.5f) / (float)h - 0.5f) * 1.4f;
+                    uint32_t sample = bg;
+
+                    if (style == GLASSES_NONE) {
+                        /* Small subtle crossed circle icon */
+                        float d = hypotf(nx * 0.9f, ny);
+                        if (d <= 0.44f && d >= 0.34f) sample = lerp_rgb_px(bg, fcol, 0.55f);
+                        else if (d < 0.34f && fabsf(nx * 0.9f + ny) < 0.055f) sample = lerp_rgb_px(bg, fcol, 0.55f);
+                    } else {
+                        float ax = fabsf(nx);
+                        float lx = ax - 0.78f; /* center of right/left lens at +-0.78 */
+                        float ly = ny;
+                        int is_round = (style == GLASSES_ROUND);
+                        float lens_d;
+                        if (is_round) {
+                            lens_d = hypotf(lx * 1.0f, ly * 1.08f) - 0.49f;
+                        } else {
+                            float dx = fabsf(lx) - 0.42f; if (dx < 0.0f) dx = 0.0f;
+                            float dy = fabsf(ly) - 0.30f; if (dy < 0.0f) dy = 0.0f;
+                            lens_d = hypotf(dx, dy) - 0.14f;
+                        }
+
+                        /* Translucent crystal lens fill or dark shades fill */
+                        if (lens_d <= 0.0f) {
+                            if (style == GLASSES_SUNGLASSES) {
+                                uint32_t shade = 0x181A22u;
+                                float diag = lx + ly;
+                                if (fabsf(diag + 0.14f) < 0.055f || fabsf(diag - 0.06f) < 0.035f) shade = 0xDCE4F2u;
+                                sample = shade;
+                            } else {
+                                sample = lerp_rgb_px(bg, 0x9AC8F5u, 0.28f);
+                            }
+                        }
+
+                        /* Nose bridge & outer temple arms */
+                        uint32_t metal = (fcol == 0xD8B25Au || fcol == 0xD69288u)
+                                         ? (bg_lum > 18000u ? 0xB88C34u : 0xF2D282u)
+                                         : (bg_lum > 18000u ? 0x8B94A2u : 0xDDE5F0u);
+                        float bridge_y = (style == GLASSES_HALF_BOTTOM) ? 0.12f :
+                                         (style == GLASSES_RIMLESS)     ? -0.05f : -0.22f;
+                        if (ax <= 0.30f && fabsf(ny - bridge_y) <= 0.065f) {
+                            sample = (style == GLASSES_BROWLINE) ? metal : fcol;
+                        }
+                        if (ax >= 1.32f && ax <= 1.62f && fabsf(ny - (style == GLASSES_HALF_BOTTOM ? -0.02f : -0.18f)) <= 0.065f) {
+                            sample = fcol;
+                        }
+
+                        /* Style-specific frame stroke along perimeter */
+                        if (style == GLASSES_RECT || style == GLASSES_ROUND || style == GLASSES_SUNGLASSES) {
+                            if (lens_d >= -0.085f && lens_d <= 0.045f) sample = fcol;
+                        } else if (style == GLASSES_HALF_TOP) {
+                            if (lens_d >= -0.085f && lens_d <= 0.045f) {
+                                if (ny <= 0.06f) sample = fcol;
+                                else sample = lerp_rgb_px(bg, 0x8EB8E0u, 0.55f);
+                            }
+                        } else if (style == GLASSES_HALF_BOTTOM) {
+                            if (lens_d >= -0.085f && lens_d <= 0.045f && ny >= -0.04f) sample = fcol;
+                        } else if (style == GLASSES_BROWLINE) {
+                            if (ny <= -0.02f && lens_d >= -0.125f && lens_d <= 0.065f) sample = fcol;
+                            else if (ny > -0.02f && lens_d >= -0.055f && lens_d <= 0.030f) sample = metal;
+                            if (fabsf(lx - 0.46f) <= 0.055f && fabsf(ny + 0.26f) <= 0.045f) sample = metal;
+                        } else if (style == GLASSES_RIMLESS) {
+                            if (lens_d >= -0.045f && lens_d <= 0.025f) sample = lerp_rgb_px(bg, 0x7BAAD6u, 0.65f);
+                            /* Inner & outer tiny metallic mounts */
+                            if ((fabsf(lx + 0.52f) <= 0.08f || fabsf(lx - 0.52f) <= 0.08f) && fabsf(ny + 0.05f) <= 0.065f) {
+                                sample = fcol;
+                            }
+                        }
+                    }
+
+                    sr += (sample >> 16) & 255u;
+                    sg += (sample >> 8) & 255u;
+                    sb += sample & 255u;
+                }
+            }
+            px[y * w + x] = ((sr >> 2) << 16) | ((sg >> 2) << 8) | (sb >> 2);
+        }
+    }
+    BitBlt(hdc, cx - w / 2, cy - h / 2, w, h, mdc, 0, 0, SRCCOPY);
+    SelectObject(mdc, old);
+    DeleteObject(bmp);
+    DeleteDC(mdc);
+}
+
+static void measure_owner_menu(HWND window, MEASUREITEMSTRUCT *mis) {
+    if (!mis || mis->CtlType != ODT_MENU || !mis->itemData) return;
+    const OwnerMenuItem *it = (const OwnerMenuItem *)(uintptr_t)mis->itemData;
+    int dpi = app_menu.dpi ? app_menu.dpi : 96;
+    HDC hdc = GetDC(window);
+    HGDIOBJ old = app_menu.font ? SelectObject(hdc, app_menu.font) : NULL;
+    SIZE sz = {0};
+    if (it->type == OMENU_TELEGRAM) {
+        const WCHAR *t = L"Made with     by @MrNasN in Telegram";
+        GetTextExtentPoint32W(hdc, t, (int)wcslen(t), &sz);
+    } else if (it->label) {
+        GetTextExtentPoint32W(hdc, it->label, (int)wcslen(it->label), &sz);
+    }
+    if (old) SelectObject(hdc, old);
+    ReleaseDC(window, hdc);
+
+    int left_gut = 26 * dpi / 96;
+    int right_pad = (it->type == OMENU_GLASSES) ? (56 * dpi / 96) :
+                    ((it->type == OMENU_SWATCH) ? (36 * dpi / 96) : (14 * dpi / 96));
+    int min_h = 24 * dpi / 96;
+    int h = (int)sz.cy + 8 * dpi / 96;
+    mis->itemWidth = (UINT)(left_gut + sz.cx + right_pad);
+    mis->itemHeight = (UINT)(h > min_h ? h : min_h);
+}
+
+static void draw_owner_menu(const DRAWITEMSTRUCT *dis) {
+    if (!dis || dis->CtlType != ODT_MENU || !dis->itemData) return;
+    const OwnerMenuItem *it = (const OwnerMenuItem *)(uintptr_t)dis->itemData;
+    int dpi = app_menu.dpi ? app_menu.dpi : 96;
+    int sel = (dis->itemState & ODS_SELECTED) != 0;
+    int chk = (dis->itemState & ODS_CHECKED) != 0;
+
+    COLORREF bg_col = sel ? GetSysColor(COLOR_HIGHLIGHT) : GetSysColor(COLOR_MENU);
+    COLORREF fg_col = sel ? GetSysColor(COLOR_HIGHLIGHTTEXT) : GetSysColor(COLOR_MENUTEXT);
+    HBRUSH bg_br = CreateSolidBrush(bg_col);
+    FillRect(dis->hDC, &dis->rcItem, bg_br);
+    DeleteObject(bg_br);
+
+    HGDIOBJ old_font = app_menu.font ? SelectObject(dis->hDC, app_menu.font) : NULL;
+    SetBkMode(dis->hDC, TRANSPARENT);
+    SetTextColor(dis->hDC, fg_col);
+
+    int cy = (dis->rcItem.top + dis->rcItem.bottom) / 2;
+    int left_gut = 26 * dpi / 96;
+    if (chk) {
+        int pen_w = (dpi >= 144) ? 2 : 1;
+        HPEN pen = CreatePen(PS_SOLID, pen_w, fg_col);
+        HGDIOBJ op = SelectObject(dis->hDC, pen);
+        int cx0 = dis->rcItem.left + 8 * dpi / 96;
+        int s = 3 * dpi / 96;
+        if (s < 2) s = 2;
+        MoveToEx(dis->hDC, cx0, cy, NULL);
+        LineTo(dis->hDC, cx0 + s, cy + s);
+        LineTo(dis->hDC, cx0 + s * 3, cy - s);
+        SelectObject(dis->hDC, op);
+        DeleteObject(pen);
+    }
+
+    if (it->type == OMENU_TELEGRAM) {
+        const WCHAR *p1 = L"Made with ";
+        const WCHAR *p2 = L" by @MrNasN in Telegram";
+        RECT tr1 = dis->rcItem;
+        tr1.left += left_gut;
+        SIZE s1 = {0};
+        GetTextExtentPoint32W(dis->hDC, p1, (int)wcslen(p1), &s1);
+        DrawTextW(dis->hDC, p1, -1, &tr1, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        int hsz = 14 * dpi / 96;
+        int hx = tr1.left + s1.cx + hsz / 2 + 2 * dpi / 96;
+        draw_menu_glyph_dib(dis->hDC, hx, cy, hsz, bg_col, 1, 0, 0, 0, 0);
+        RECT tr2 = dis->rcItem;
+        tr2.left = hx + hsz / 2 + 2 * dpi / 96;
+        DrawTextW(dis->hDC, p2, -1, &tr2, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    } else if (it->type == OMENU_GLASSES && it->label) {
+        int gw = 34 * dpi / 96;
+        int gh = 15 * dpi / 96;
+        int gx = dis->rcItem.right - 10 * dpi / 96 - gw / 2;
+        RECT tr = dis->rcItem;
+        tr.left += left_gut;
+        tr.right = gx - gw / 2 - 8 * dpi / 96;
+        DrawTextW(dis->hDC, it->label, -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        draw_glasses_menu_icon(dis->hDC, gx, cy, gw, gh, bg_col, it->kind, it->c1);
+    } else if (it->label) {
+        int sw_sz = 14 * dpi / 96;
+        int sw_x = dis->rcItem.right - 10 * dpi / 96 - sw_sz / 2;
+        RECT tr = dis->rcItem;
+        tr.left += left_gut;
+        tr.right = sw_x - sw_sz / 2 - 8 * dpi / 96;
+        DrawTextW(dis->hDC, it->label, -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        if (it->type == OMENU_SWATCH) {
+            draw_menu_glyph_dib(dis->hDC, sw_x, cy, sw_sz, bg_col, 0, it->kind, it->c1, it->c2, it->c3);
+        }
+    }
+
+    if (old_font) SelectObject(dis->hDC, old_font);
+}
+
 static void open_menu(HWND window) {
     POINT cursor;
     if (!GetCursorPos(&cursor)) return;
     HMENU menu = CreatePopupMenu();
     HMENU coats = CreatePopupMenu();
     HMENU eyes = CreatePopupMenu();
+    HMENU glasses = CreatePopupMenu();
+    HMENU gcolors = CreatePopupMenu();
     HMENU privacy = CreatePopupMenu();
     HMENU sizes = CreatePopupMenu();
     HMENU sleeps = CreatePopupMenu();
-    if (!menu || !coats || !eyes || !privacy || !sizes || !sleeps) {
+    if (!menu || !coats || !eyes || !glasses || !gcolors || !privacy || !sizes || !sleeps) {
         if (menu) DestroyMenu(menu);
         if (coats) DestroyMenu(coats);
         if (eyes) DestroyMenu(eyes);
+        if (glasses) DestroyMenu(glasses);
+        if (gcolors) DestroyMenu(gcolors);
         if (privacy) DestroyMenu(privacy);
         if (sizes) DestroyMenu(sizes);
         if (sleeps) DestroyMenu(sleeps);
         return;
     }
+
+    app_menu.count = 0;
+    app_menu.dpi = (int)window_dpi(window);
+    app_menu.font = create_system_menu_font(app_menu.dpi);
 
     AppendMenuW(menu, MF_STRING | (app.reactions ? MF_CHECKED : 0), CMD_TOGGLE_REACTIONS, L"React to keyboard and mouse");
     AppendMenuW(menu, MF_STRING | (app.settings.sound_enabled ? MF_CHECKED : 0), CMD_TOGGLE_SOUND, L"Mechanical keyboard sounds");
@@ -970,17 +1475,38 @@ static void open_menu(HWND window) {
 
     for (int i = 0; i < COAT_COUNT; ++i) {
         if (i == 15) AppendMenuW(coats, MF_SEPARATOR, 0, NULL);
-        AppendMenuW(coats, MF_STRING | (app.settings.coat == i ? MF_CHECKED : 0),
-                    (uintptr_t)(CMD_COAT_BASE + i), miso_coat_name(i));
+        uint32_t c1, c2, c3; int kind;
+        miso_coat_swatch(i, &c1, &c2, &c3, &kind);
+        add_owner_item(coats, (UINT)(CMD_COAT_BASE + i), app.settings.coat == i,
+                       OMENU_SWATCH, miso_coat_name(i), kind, c1, c2, c3);
     }
     if (!AppendMenuW(menu, MF_POPUP, (uintptr_t)coats, L"Coat color")) DestroyMenu(coats);
 
     for (int i = 0; i < EYE_COUNT; ++i) {
         if (i == 1) AppendMenuW(eyes, MF_SEPARATOR, 0, NULL);
-        AppendMenuW(eyes, MF_STRING | (app.settings.eye_color == i ? MF_CHECKED : 0),
-                    (uintptr_t)(CMD_EYE_BASE + i), miso_eye_name(i));
+        uint32_t lcol, rcol;
+        miso_eye_swatch(i, app.settings.coat, &lcol, &rcol);
+        add_owner_item(eyes, (UINT)(CMD_EYE_BASE + i), app.settings.eye_color == i,
+                       OMENU_SWATCH, miso_eye_name(i), (lcol != rcol) ? 1 : 0, lcol, rcol, lcol);
     }
     if (!AppendMenuW(menu, MF_POPUP, (uintptr_t)eyes, L"Eye color")) DestroyMenu(eyes);
+
+    uint32_t gcol_c1 = 0x222329u, gcol_c2 = 0x3a3c46u;
+    miso_glasses_swatch(app.settings.glasses_color, &gcol_c1, &gcol_c2);
+    for (int i = 0; i < GLASSES_STYLE_COUNT; ++i) {
+        if (i == 1) AppendMenuW(glasses, MF_SEPARATOR, 0, NULL);
+        add_owner_item(glasses, (UINT)(CMD_GSTYLE_BASE + i), app.settings.glasses_style == i,
+                       OMENU_GLASSES, miso_glasses_style_name(i), i, gcol_c1, gcol_c2, gcol_c1);
+    }
+    AppendMenuW(glasses, MF_SEPARATOR, 0, NULL);
+    for (int i = 0; i < GCOL_COUNT; ++i) {
+        uint32_t c1, c2;
+        miso_glasses_swatch(i, &c1, &c2);
+        add_owner_item(gcolors, (UINT)(CMD_GCOL_BASE + i), app.settings.glasses_color == i,
+                       OMENU_SWATCH, miso_glasses_color_name(i), (i == GCOL_TORTOISE) ? 1 : 0, c1, c2, c1);
+    }
+    if (!AppendMenuW(glasses, MF_POPUP, (uintptr_t)gcolors, L"Glasses color")) DestroyMenu(gcolors);
+    if (!AppendMenuW(menu, MF_POPUP, (uintptr_t)glasses, L"Glasses")) DestroyMenu(glasses);
 
     AppendMenuW(privacy, MF_STRING | (app.settings.auto_password ? MF_CHECKED : 0), CMD_TOGGLE_AUTO_PW, L"Auto-detect password fields");
     AppendMenuW(privacy, MF_STRING | (app.state.opts.manual_privacy ? MF_CHECKED : 0), CMD_TOGGLE_MANUAL_PW, L"Privacy mode now");
@@ -993,7 +1519,7 @@ static void open_menu(HWND window) {
     AppendMenuW(menu, MF_STRING | (app.settings.show_chips ? MF_CHECKED : 0), CMD_TOGGLE_CHIPS, L"Show key popups");
     AppendMenuW(menu, MF_STRING | (app.settings.show_cap_letters ? MF_CHECKED : 0), CMD_TOGGLE_CAPS, L"Show keycap letters");
     AppendMenuW(menu, MF_STRING | (app.settings.show_name ? MF_CHECKED : 0), CMD_TOGGLE_SHOW_NAME, L"Show cat name tag");
-    AppendMenuW(menu, MF_STRING | (app.settings.show_sayings ? MF_CHECKED : 0), CMD_TOGGLE_SAYINGS, L"Show cat sayings");
+    AppendMenuW(menu, MF_STRING | (app.settings.show_sayings ? MF_CHECKED : 0), CMD_TOGGLE_SAYINGS, L"Allow random cat sayings");
     AppendMenuW(menu, MF_STRING | (app.settings.show_keyboard ? MF_CHECKED : 0), CMD_TOGGLE_KEYBOARD, L"Show keyboard");
     AppendMenuW(menu, MF_STRING | (app.settings.show_mouse ? MF_CHECKED : 0), CMD_TOGGLE_MOUSE, L"Show mouse");
     AppendMenuW(menu, MF_STRING | (app.settings.left_mouse ? MF_CHECKED : 0), CMD_TOGGLE_LEFT_MOUSE, L"Mouse on left side");
@@ -1025,14 +1551,20 @@ static void open_menu(HWND window) {
     AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
     AppendMenuW(menu, MF_STRING, CMD_EXIT_MISO, quit_lbl);
     AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
-    AppendMenuW(menu, MF_STRING, CMD_OPEN_TELEGRAM, L"Made with \u2764\uFE0F by @MrNasN in Telegram");
+    add_owner_item(menu, CMD_OPEN_TELEGRAM, 0, OMENU_TELEGRAM, NULL, 0, 0, 0, 0);
 
     HWND previous = GetForegroundWindow();
     SetForegroundWindow(window);
+    app.in_modal = 1;
     UINT selected = (UINT)TrackPopupMenu(menu, TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_NONOTIFY, cursor.x, cursor.y, 0, window, NULL);
+    app.in_modal = 0;
     PostMessageW(window, 0, 0, 0);
     DestroyMenu(menu);
+    if (app_menu.font) { DeleteObject(app_menu.font); app_menu.font = NULL; }
+    app_menu.count = 0;
     if (previous && previous != window && GetForegroundWindow() == window) SetForegroundWindow(previous);
+    app.last_zcheck_ms = 0;
+    ensure_visible_topmost(window, 0);
 
     if (selected == CMD_EXIT_MISO) {
         DestroyWindow(window);
@@ -1070,6 +1602,17 @@ static void open_menu(HWND window) {
         save_settings(window);
     } else if (selected >= CMD_EYE_BASE && selected < CMD_EYE_BASE + EYE_COUNT) {
         app.settings.eye_color = (int)(selected - CMD_EYE_BASE);
+        apply_options_from_settings();
+        draw_frame(window);
+        save_settings(window);
+    } else if (selected >= CMD_GSTYLE_BASE && selected < CMD_GSTYLE_BASE + GLASSES_STYLE_COUNT) {
+        app.settings.glasses_style = (int)(selected - CMD_GSTYLE_BASE);
+        apply_options_from_settings();
+        draw_frame(window);
+        save_settings(window);
+    } else if (selected >= CMD_GCOL_BASE && selected < CMD_GCOL_BASE + GCOL_COUNT) {
+        app.settings.glasses_color = (int)(selected - CMD_GCOL_BASE);
+        if (app.settings.glasses_style == GLASSES_NONE) app.settings.glasses_style = GLASSES_RECT;
         apply_options_from_settings();
         draw_frame(window);
         save_settings(window);
@@ -1225,6 +1768,18 @@ static LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LP
         case WM_RBUTTONUP:
             if (!app.dragging && app.ready) open_menu(window);
             return 0;
+        case WM_MEASUREITEM:
+            if (wparam == 0) {
+                measure_owner_menu(window, (MEASUREITEMSTRUCT *)lparam);
+                return TRUE;
+            }
+            return FALSE;
+        case WM_DRAWITEM:
+            if (wparam == 0) {
+                draw_owner_menu((const DRAWITEMSTRUCT *)lparam);
+                return TRUE;
+            }
+            return FALSE;
         case WM_DPICHANGED:
             if (app.ready && size_surface(window)) {
                 const RECT *suggested = (const RECT *)lparam;
@@ -1238,7 +1793,38 @@ static LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LP
             return 0;
         case WM_DISPLAYCHANGE:
         case WM_SETTINGCHANGE:
-            if (app.ready && !app.dragging) fit_position(window, 0);
+            if (app.ready && !app.dragging) {
+                fit_position(window, 0);
+                app.last_zcheck_ms = 0;
+                ensure_visible_topmost(window, 0);
+            }
+            return 0;
+        case WM_WINDOWPOSCHANGING:
+            if (app.ready && !app.in_modal && lparam) {
+                WINDOWPOS *wp = (WINDOWPOS *)lparam;
+                wp->flags &= ~SWP_HIDEWINDOW;
+                if (!(wp->flags & SWP_NOZORDER) && wp->hwndInsertAfter != HWND_TOPMOST) {
+                    wp->hwndInsertAfter = HWND_TOPMOST;
+                }
+            }
+            return DefWindowProcW(window, message, wparam, lparam);
+        case WM_SHOWWINDOW:
+            if (!wparam && app.ready && !app.in_modal) {
+                PostMessageW(window, WM_APP + 1, 0, 0);
+                return 0;
+            }
+            return DefWindowProcW(window, message, wparam, lparam);
+        case WM_SYSCOMMAND:
+            if ((wparam & 0xFFF0u) == SC_MINIMIZE && app.ready) return 0;
+            return DefWindowProcW(window, message, wparam, lparam);
+        case WM_APP + 1:
+        case 0x031E: /* WM_DWMCOMPOSITIONCHANGED */
+        case 0x0218: /* WM_POWERBROADCAST */
+            if (app.ready) {
+                app.last_zcheck_ms = 0;
+                ensure_visible_topmost(window, 0);
+                draw_frame(window);
+            }
             return 0;
         case WM_DESTROY:
             if (app.ready) save_settings(window);
@@ -1257,6 +1843,7 @@ static LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LP
                 app.pw_wake_event = NULL;
             }
             miso_sound_shutdown();
+            miso_render_shutdown();
             release_surface(&app.surface);
             PostQuitMessage(0);
             return 0;

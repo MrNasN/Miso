@@ -78,9 +78,40 @@ enum {
     EYE_COUNT
 };
 
+enum {
+    GLASSES_NONE = 0,
+    GLASSES_RECT,
+    GLASSES_HALF_TOP,
+    GLASSES_HALF_BOTTOM,
+    GLASSES_RIMLESS,
+    GLASSES_ROUND,
+    GLASSES_SUNGLASSES,
+    GLASSES_BROWLINE,
+    GLASSES_STYLE_COUNT
+};
+
+enum {
+    GCOL_BLACK = 0,
+    GCOL_GUNMETAL,
+    GCOL_SILVER,
+    GCOL_GOLD,
+    GCOL_ROSE_GOLD,
+    GCOL_TORTOISE,
+    GCOL_BROWN,
+    GCOL_BLUE,
+    GCOL_SKY,
+    GCOL_PINK,
+    GCOL_RED,
+    GCOL_MINT,
+    GCOL_WHITE,
+    GCOL_COUNT
+};
+
 typedef struct {
     int coat;
     int eye_color;
+    int glasses_style;
+    int glasses_color;
     int show_keyboard;
     int show_mouse;
     int left_mouse;
@@ -228,6 +259,11 @@ typedef struct {
 const MisoKeyDef *miso_key_defs(void);
 const wchar_t *miso_coat_name(int coat);
 const wchar_t *miso_eye_name(int eye_color);
+const wchar_t *miso_glasses_style_name(int style);
+const wchar_t *miso_glasses_color_name(int color);
+void miso_coat_swatch(int coat, uint32_t *c1, uint32_t *c2, uint32_t *c3, int *kind);
+void miso_eye_swatch(int eye_color, int active_coat, uint32_t *left, uint32_t *right);
+void miso_glasses_swatch(int glasses_color, uint32_t *c1, uint32_t *c2);
 void miso_default_options(MisoOptions *opts);
 
 void miso_reset(MisoState *state, uint64_t now);
@@ -251,6 +287,8 @@ void miso_step(MisoState *state, uint64_t now);
 int miso_recommended_interval_ms(const MisoState *state, uint64_t now);
 
 void miso_render_scene(uint32_t *destination, int width, int height, const MisoState *state, uint64_t now);
+void miso_render_trim(int free_cache);
+void miso_render_shutdown(void);
 
 void miso_sound_init(void);
 void miso_sound_shutdown(void);
