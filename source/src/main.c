@@ -17,6 +17,9 @@
 static const WCHAR CLASS_NAME[] = L"MisoDesktopOverlay";
 static const WCHAR SETTINGS_KEY[] = L"Software\\MisoDesktop";
 static const WCHAR SETTINGS_VALUE[] = L"WindowSettings";
+static const WCHAR RUN_KEY[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+static const WCHAR STARTUP_APPROVED_KEY[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run";
+static const WCHAR STARTUP_VALUE[] = L"MisoDesktop";
 
 #define SETTINGS_MAGIC_V2 0x4D495332u
 #define SETTINGS_MAGIC_V3 0x4D495333u
@@ -49,6 +52,7 @@ enum {
     CMD_SLEEP_MISO,
     CMD_TOGGLE_SAYINGS,
     CMD_SAY_HELLO,
+    CMD_TOGGLE_STARTUP,
     CMD_OPEN_TELEGRAM,
     CMD_SLEEP_BASE = 60,
     CMD_EYE_BASE = 80,
@@ -346,6 +350,148 @@ static void save_settings(HWND window) {
         app.settings.y = rect.top;
         RegSetKeyValueW(HKEY_CURRENT_USER, SETTINGS_KEY, SETTINGS_VALUE, REG_BINARY, &app.settings, sizeof(app.settings));
     }
+}
+
+/* --- Windows logon startup management (HKCU\...\Run + StartupApproved) --- */
+static int current_exe_path(WCHAR *out, DWORD cap) {
+    if (!out || cap < 4) return 0;
+    DWORD len = GetModuleFileNameW(NULL, out, cap);
+    if (len == 0 || len >= cap) {
+        out[0] = 0;
+        return 0;
+    }
+    out[len] = 0;
+    return 1;
+}
+
+static void extract_startup_exe_path(const WCHAR *cmd, WCHAR *out, DWORD cap) {
+    if (!out || cap == 0) return;
+    out[0] = 0;
+    if (!cmd) return;
+    while (*cmd == L' ' || *cmd == L'\t') cmd++;
+    if (!*cmd) return;
+
+    DWORD i = 0;
+    if (*cmd == L'"') {
+        cmd++;
+        while (*cmd && *cmd != L'"' && i + 1 < cap) out[i++] = *cmd++;
+        out[i] = 0;
+        return;
+    }
+
+    for (const WCHAR *p = cmd; *p; ++p) {
+        if (p[0] == L'.' &&
+            (p[1] == L'e' || p[1] == L'E') &&
+            (p[2] == L'x' || p[2] == L'X') &&
+            (p[3] == L'e' || p[3] == L'E') &&
+            (p[4] == 0 || p[4] == L' ' || p[4] == L'\t')) {
+            size_t len = (size_t)((p + 4) - cmd);
+            if (len >= cap) len = cap - 1;
+            memcpy(out, cmd, len * sizeof(WCHAR));
+            out[len] = 0;
+            return;
+        }
+    }
+
+    while (*cmd && *cmd != L' ' && *cmd != L'\t' && i + 1 < cap) out[i++] = *cmd++;
+    out[i] = 0;
+}
+
+static int paths_equal_ci(const WCHAR *a, const WCHAR *b) {
+    if (!a || !b || !a[0] || !b[0]) return 0;
+    WCHAR la[1024], lb[1024];
+    size_t na = wcslen(a), nb = wcslen(b);
+    if (na >= 1024 || nb >= 1024) return 0;
+    memcpy(la, a, (na + 1) * sizeof(WCHAR));
+    memcpy(lb, b, (nb + 1) * sizeof(WCHAR));
+    CharLowerBuffW(la, (DWORD)na);
+    CharLowerBuffW(lb, (DWORD)nb);
+    return wcscmp(la, lb) == 0;
+}
+
+static int is_startup_enabled(void) {
+    WCHAR cur_exe[1024] = {0};
+    if (!current_exe_path(cur_exe, 1024)) return 0;
+
+    WCHAR cmd[1200] = {0};
+    DWORD size = sizeof(cmd);
+    if (RegGetValueW(HKEY_CURRENT_USER, RUN_KEY, STARTUP_VALUE, RRF_RT_REG_SZ, NULL, cmd, &size) != ERROR_SUCCESS) {
+        return 0;
+    }
+    cmd[(sizeof(cmd) / sizeof(cmd[0])) - 1] = 0;
+
+    WCHAR reg_exe[1024] = {0};
+    extract_startup_exe_path(cmd, reg_exe, 1024);
+    if (!paths_equal_ci(reg_exe, cur_exe)) return 0;
+
+    BYTE approved[32] = {0};
+    DWORD ap_size = sizeof(approved);
+    if (RegGetValueW(HKEY_CURRENT_USER, STARTUP_APPROVED_KEY, STARTUP_VALUE, RRF_RT_REG_BINARY, NULL, approved, &ap_size) == ERROR_SUCCESS &&
+        ap_size >= 1 && (approved[0] & 0x01u) != 0) {
+        return 0;
+    }
+    return 1;
+}
+
+static int set_startup_enabled(int enable) {
+    HKEY ap_key = NULL;
+    if (enable) {
+        WCHAR exe_path[1024] = {0};
+        if (!current_exe_path(exe_path, 1024)) return 0;
+        WCHAR cmd[1100] = {0};
+        int n = swprintf(cmd, 1100, L"\"%ls\" --startup", exe_path);
+        if (n <= 0 || n >= 1100) return 0;
+
+        HKEY run_key = NULL;
+        LSTATUS st = RegCreateKeyExW(HKEY_CURRENT_USER, RUN_KEY, 0, NULL, REG_OPTION_NON_VOLATILE,
+                                     KEY_SET_VALUE, NULL, &run_key, NULL);
+        if (st != ERROR_SUCCESS) return 0;
+        DWORD bytes = (DWORD)((wcslen(cmd) + 1) * sizeof(WCHAR));
+        st = RegSetValueExW(run_key, STARTUP_VALUE, 0, REG_SZ, (const BYTE *)cmd, bytes);
+        RegCloseKey(run_key);
+        if (st != ERROR_SUCCESS) return 0;
+
+        /* Mark enabled explicitly in StartupApproved\Run so Windows Task Manager / Settings show Enabled immediately. */
+        static const BYTE enabled_blob[12] = { 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+        if (RegCreateKeyExW(HKEY_CURRENT_USER, STARTUP_APPROVED_KEY, 0, NULL, REG_OPTION_NON_VOLATILE,
+                            KEY_SET_VALUE, NULL, &ap_key, NULL) == ERROR_SUCCESS) {
+            RegSetValueExW(ap_key, STARTUP_VALUE, 0, REG_BINARY, enabled_blob, sizeof(enabled_blob));
+            RegCloseKey(ap_key);
+        }
+        return 1;
+    }
+
+    HKEY run_key = NULL;
+    LSTATUS st = RegOpenKeyExW(HKEY_CURRENT_USER, RUN_KEY, 0, KEY_SET_VALUE, &run_key);
+    if (st == ERROR_SUCCESS) {
+        st = RegDeleteValueW(run_key, STARTUP_VALUE);
+        RegCloseKey(run_key);
+        if (st != ERROR_SUCCESS && st != ERROR_FILE_NOT_FOUND) return 0;
+    } else if (st != ERROR_FILE_NOT_FOUND) {
+        return 0;
+    }
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, STARTUP_APPROVED_KEY, 0, KEY_SET_VALUE, &ap_key) == ERROR_SUCCESS) {
+        RegDeleteValueW(ap_key, STARTUP_VALUE);
+        RegCloseKey(ap_key);
+    }
+    return 1;
+}
+
+static int has_startup_arg(const WCHAR *cmd) {
+    if (!cmd) return 0;
+    const WCHAR *p = cmd;
+    while (*p) {
+        while (*p == L' ' || *p == L'\t') p++;
+        if (!*p) break;
+        const WCHAR *start = p;
+        while (*p && *p != L' ' && *p != L'\t') p++;
+        size_t len = (size_t)(p - start);
+        if ((len == 9 && wcsncmp(start, L"--startup", 9) == 0) ||
+            (len == 8 && wcsncmp(start, L"/startup", 8) == 0)) {
+            return 1;
+        }
+    }
+    return 0;
 }
 
 /* --- Multi-language keyboard layout translation --- */
@@ -1535,6 +1681,8 @@ static void open_menu(HWND window) {
     AppendMenuW(sizes, MF_STRING | (app.settings.size == CMD_SIZE_MEDIUM ? MF_CHECKED : 0), CMD_SIZE_MEDIUM, L"Medium");
     AppendMenuW(sizes, MF_STRING | (app.settings.size == CMD_SIZE_LARGE ? MF_CHECKED : 0), CMD_SIZE_LARGE, L"Large");
     if (!AppendMenuW(menu, MF_POPUP, (uintptr_t)sizes, L"Size")) DestroyMenu(sizes);
+    AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
+    AppendMenuW(menu, MF_STRING | (is_startup_enabled() ? MF_CHECKED : 0), CMD_TOGGLE_STARTUP, L"Start with Windows");
 
     WCHAR pet_lbl[48], ren_lbl[48], quit_lbl[48];
     swprintf(pet_lbl, 48, L"Pet %.31ls", cat_title());
@@ -1688,6 +1836,14 @@ static void open_menu(HWND window) {
         app.settings.follow_cursor = !app.settings.follow_cursor;
         apply_options_from_settings();
         save_settings(window);
+    } else if (selected == CMD_TOGGLE_STARTUP) {
+        int want = !is_startup_enabled();
+        if (!set_startup_enabled(want)) {
+            MessageBoxW(window, L"Windows could not update the startup setting.", cat_title(), MB_OK | MB_ICONERROR);
+        } else {
+            miso_say(&app.state, GetTickCount64(), want ? L"I'll start with Windows!" : L"Startup turned off.", 3200);
+            draw_frame(window);
+        }
     } else if (selected == CMD_PET_MISO) {
         miso_pet_pulse(&app.state, GetTickCount64(), -1, 2800);
         draw_frame(window);
@@ -1826,6 +1982,9 @@ static LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LP
                 draw_frame(window);
             }
             return 0;
+        case WM_ENDSESSION:
+            if (wparam && app.ready) save_settings(window);
+            return 0;
         case WM_DESTROY:
             if (app.ready) save_settings(window);
             app.ready = 0;
@@ -1852,14 +2011,14 @@ static LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LP
     }
 }
 
-static int run(void) {
+static int run(int is_startup) {
     HANDLE instance_lock = CreateMutexW(NULL, FALSE, L"Local\\MisoDesktop.MainInstance");
     if (!instance_lock) {
-        MessageBoxW(NULL, L"Windows could not start Miso.", L"Miso Desktop", MB_OK | MB_ICONERROR);
+        if (!is_startup) MessageBoxW(NULL, L"Windows could not start Miso.", L"Miso Desktop", MB_OK | MB_ICONERROR);
         return 1;
     }
     if (GetLastError() == ERROR_ALREADY_EXISTS) {
-        MessageBoxW(NULL, L"Miso is already on your desktop.", L"Miso Desktop", MB_OK | MB_ICONINFORMATION);
+        if (!is_startup) MessageBoxW(NULL, L"Miso is already on your desktop.", L"Miso Desktop", MB_OK | MB_ICONINFORMATION);
         CloseHandle(instance_lock);
         return 0;
     }
@@ -1928,7 +2087,6 @@ static int run(void) {
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE previous, WCHAR *command_line, int show) {
     (void)instance;
     (void)previous;
-    (void)command_line;
     (void)show;
-    return run();
+    return run(has_startup_arg(command_line));
 }
