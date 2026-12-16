@@ -83,6 +83,22 @@ static const wchar_t *const GLASSES_COLOR_NAMES[GCOL_COUNT] = {
     L"Pearl white"
 };
 
+static const wchar_t *const HAT_NAMES[HAT_COUNT] = {
+    L"None (No hat)",
+    L"Santa hat",
+    L"Elf hat",
+    L"Reindeer antlers",
+    L"Frosty winter beanie"
+};
+
+static const wchar_t *const SCARF_NAMES[SCARF_COUNT] = {
+    L"None (No scarf)",
+    L"Santa (Red & white)",
+    L"Elf (Green & red)",
+    L"Reindeer (Green, red & white)",
+    L"Frosty (Ice blue & white)"
+};
+
 /* 60% ANSI layout matching the cat's perspective (col 0 is +X screen-right). */
 static const MisoKeyDef KEY_DEFS[MISO_KEY_COUNT] = {
     /* Row 0 (indices 0..13) */
@@ -203,12 +219,25 @@ const wchar_t *miso_glasses_color_name(int color) {
     return GLASSES_COLOR_NAMES[color];
 }
 
+const wchar_t *miso_hat_name(int style) {
+    if (style < 0 || style >= HAT_COUNT) return HAT_NAMES[0];
+    return HAT_NAMES[style];
+}
+
+const wchar_t *miso_scarf_name(int style) {
+    if (style < 0 || style >= SCARF_COUNT) return SCARF_NAMES[0];
+    return SCARF_NAMES[style];
+}
+
 void miso_default_options(MisoOptions *opts) {
     memset(opts, 0, sizeof(*opts));
     opts->coat = COAT_TUXEDO;
     opts->eye_color = EYE_DEFAULT;
     opts->glasses_style = GLASSES_NONE;
     opts->glasses_color = GCOL_BLACK;
+    opts->hat_style = HAT_NONE;
+    opts->scarf_style = SCARF_NONE;
+    opts->reindeer_nose = 0;
     opts->show_keyboard = 1;
     opts->show_mouse = 1;
     opts->left_mouse = 1;

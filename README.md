@@ -14,7 +14,7 @@ A lightweight, pure-C11 Win32 interactive 3D desktop companion for **Windows 10 
 4. Miso appears in the bottom-right corner of your desktop without stealing window focus.
    - **Move:** Left-click and drag Miso anywhere on the screen.
    - **Pet:** Click Miso or rub the cursor back and forth over Miso's head.
-   - **Customize & Control:** **Right-click** Miso to access coats, eye colors, glasses, privacy settings, typing sounds, key popups, layout options, startup toggle, sleep timer, size, custom cat name, and more.
+   - **Customize & Control:** **Right-click** Miso to access coats, eye colors, glasses, festive outfits (presets + mix-and-match hats, scarves, and red reindeer nose), privacy settings, typing sounds, key popups, layout options, startup toggle, sleep timer, size, custom cat name, and more.
 
 ---
 
@@ -30,7 +30,7 @@ Some antivirus tools—especially **Smadav**, **Windows Defender**, or **Windows
 - **100% Open Source:** Every line of code is right here in [`source/src/`](source/src/). You can inspect the code yourself or compile it directly from source using the build scripts below.
 - **Fully Offline & Local:** Miso imports no networking libraries (`WinINet`, `WinHTTP`, `Winsock`), never connects to the internet, and never logs or saves keystrokes to disk.
 - **Built-in Password Privacy:** When a password field is focused (or Privacy Mode is toggled manually), Miso stops displaying floating key chips, stops lighting up keys, moves paws to neutral positions, and puts on sunglasses or closes its eyes.
-- **Minimal Storage:** Only your UI preferences (window coordinates, size, coat, eye color, glasses, cat name, and toggles) are stored locally under `HKEY_CURRENT_USER\Software\MisoDesktop\WindowSettings` (plus an optional `Run` entry if you explicitly enable **Start with Windows**).
+- **Minimal Storage:** Only your UI preferences (window coordinates, size, coat, eye color, glasses, festive hat/scarf/nose selection, cat name, and toggles) are stored locally under `HKEY_CURRENT_USER\Software\MisoDesktop\WindowSettings` (plus an optional `Run` entry if you explicitly enable **Start with Windows**).
 
 ### How to whitelist Miso if your antivirus closes or blocks it
 
@@ -57,7 +57,7 @@ Some antivirus tools—especially **Smadav**, **Windows Defender**, or **Windows
 - **Multi-Language & Arabic Layout Support:** Tracks the active foreground thread's keyboard layout (`HKL`), including Windows 11 UWP/`CoreWindow` apps and Notepad, updating 3D keycap legends and floating key popups (with shaped Unicode/Arabic rendering).
 - **Mechanical Switch Audio Synthesizer:** Background `waveOut` polyphonic mixer (`sound.c`) generating low-latency tactile switch clicks (`down_alpha`, `down_wide`, `up_key`, `mouse_click`), plus optional custom `sounds\*.wav` overrides.
 - **Automatic & Manual Password Privacy:** Detects Win32 `ES_PASSWORD` / `EM_GETPASSWORDCHAR`, `Credential Dialog Xaml Host`, and UI Automation `CurrentIsPassword` / bilingual keywords, putting on 3D sunglasses or closing Miso's eyes.
-- **Deep Customization:** **26 coat presets**, **14 eye colors** (including heterochromia), **8 glasses styles** in **13 frame colors**, **custom Unicode cat name**, **random cat sayings**, **left/right mouse placement**, **cursor tracking**, **sleep timers**, **window sizes**, and **optional Start with Windows**.
+- **Deep Customization:** **26 coat presets**, **14 eye colors** (including heterochromia), **8 glasses styles** in **13 frame colors**, **4 festive holiday outfits** (**Classic Santa**, **Christmas Elf**, **Cute Reindeer**, and **Frosty Winter**) with independent mix-and-match **hats**, **knitted scarves**, and toggleable **Red reindeer nose**, plus **custom Unicode cat name**, **random cat sayings**, **left/right mouse placement**, **cursor tracking**, **sleep timers**, **window sizes**, and **optional Start with Windows**.
 
 ---
 
@@ -100,14 +100,14 @@ flowchart LR
     React -->|"MisoState"| Render["render.c (2x SSAA 3D + GDI Overlay)"]
     Render -->|"Premultiplied BGRA DIB"| Main
     Main -->|"UpdateLayeredWindow (ULW_ALPHA)"| Overlay["Transparent Always-on-Top Overlay"]
-    Main <-->|"HKCU\\Software\\MisoDesktop"| Reg["Windows Registry Settings V5"]
+    Main <-->|"HKCU\\Software\\MisoDesktop"| Reg["Windows Registry Settings V6"]
 ```
 
 ### 1. Shared Contracts (`source/src/miso.h`)
 Defines all shared state and configuration interfaces between the Win32 shell, simulation engine, 3D renderer, and audio mixer:
 - **Logical Canvas & Limits:** `MISO_WIDTH = 320`, `MISO_HEIGHT = 272`, `MISO_KEY_COUNT = 60`, `MISO_MAX_CHIPS = 16`, `MISO_MAX_HELD = 16`, `MISO_NAME_MAX = 32`, `MISO_SPEECH_MAX = 64`.
-- **Enums:** `COAT_COUNT = 26`, `EYE_COUNT = 14`, `GLASSES_STYLE_COUNT = 8`, `GCOL_COUNT = 13`, idle actions (`ACT_LOOK_L` through `ACT_TAIL`), and privacy styles (`PRIVACY_GLASSES`, `PRIVACY_CLOSE_EYES`).
-- **`MisoOptions` & `MisoState`:** Holds user toggles, coat/eye/glasses selections, paw positions (`MisoPawState`), key glow states (`MisoKeyState`), floating key popups (`MisoChip`), held-key tracking (`MisoHeldKey`), head/gaze angles (`turn`, `nod`, `tilt`, `gaze_x`, `gaze_y`), speech bubble buffers, and timers.
+- **Enums:** `COAT_COUNT = 26`, `EYE_COUNT = 14`, `GLASSES_STYLE_COUNT = 8`, `GCOL_COUNT = 13`, `HAT_COUNT = 5` (`HAT_NONE`, `HAT_SANTA`, `HAT_ELF`, `HAT_REINDEER`, `HAT_BEANIE`), `SCARF_COUNT = 5` (`SCARF_NONE`, `SCARF_SANTA`, `SCARF_ELF`, `SCARF_REINDEER`, `SCARF_FROSTY`), idle actions (`ACT_LOOK_L` through `ACT_TAIL`), and privacy styles (`PRIVACY_GLASSES`, `PRIVACY_CLOSE_EYES`).
+- **`MisoOptions` & `MisoState`:** Holds user toggles, coat/eye/glasses/hat/scarf/reindeer-nose selections, paw positions (`MisoPawState`), key glow states (`MisoKeyState`), floating key popups (`MisoChip`), held-key tracking (`MisoHeldKey`), head/gaze angles (`turn`, `nod`, `tilt`, `gaze_x`, `gaze_y`), speech bubble buffers, and timers.
 
 ### 2. Win32 Host, Input & Privacy Monitor (`source/src/main.c`)
 - **Single Instance & DPI:** Acquires `Local\MisoDesktop.MainInstance` mutex and enables `PerMonitorV2` DPI awareness dynamically (`SetProcessDpiAwarenessContext`, falling back to `SetProcessDPIAware`).
@@ -119,10 +119,11 @@ Defines all shared state and configuration interfaces between the Win32 shell, s
 - **Background Password Detection (`password_thread_proc`):**
   - Runs on a dedicated STA COM thread (`COINIT_APARTMENTTHREADED`), deferred until actual key/click activity arrives (`app.pw_armed`) and cooldown-gated.
   - Performs fast Win32 checks (`Credential Dialog Xaml Host`, `ES_PASSWORD`, `EM_GETPASSWORDCHAR` via `SendMessageTimeoutW`), then falls back to `IUIAutomation_GetFocusedElement` (`CurrentIsPassword` and English/Arabic `UIA_EditControlTypeId` label checks).
-- **Owner-Drawn Menu, Rename Dialog & Settings Persistence:**
-  - Builds custom color swatches and glasses preview icons directly in DIB memory (`draw_menu_glyph_dib`, `draw_glasses_menu_icon`).
+- **Owner-Drawn Menu, Festive Outfits & Settings Persistence:**
+  - Builds custom color swatches (`OMENU_SWATCH`, including coat, eye, glasses, hat, and scarf swatches via `miso_hat_swatch` / `miso_scarf_swatch`) and glasses preview icons directly in DIB memory (`draw_menu_glyph_dib`, `draw_glasses_menu_icon`).
+  - Organizes **Festive outfits** with one-click full presets (`Classic Santa`, `Christmas Elf`, `Cute Reindeer`, `Frosty Winter`, `None`) plus independent `Hat (Mix & Match)`, `Scarf (Mix & Match)`, and `Red reindeer nose` controls.
   - `open_rename_dialog()` constructs an in-memory Win32 `DLGTEMPLATE` with `DialogBoxIndirectParamW`.
-  - Saves binary preferences under `HKCU\Software\MisoDesktop\WindowSettings` (`Settings` V5 `0x4D495335u`), automatically migrating Legacy, V2, V3, and V4 structs, and saves on `WM_ENDSESSION` / `WM_DESTROY`.
+  - Saves binary preferences under `HKCU\Software\MisoDesktop\WindowSettings` (`Settings` V6 `0x4D495336u`), automatically migrating Legacy, V2, V3, V4, and `SettingsV5` structs cleanly, and saves on `WM_ENDSESSION` / `WM_DESTROY`.
   - Optional **Start with Windows** manages `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` and `StartupApproved\Run` with `--startup`.
 
 ### 3. Kinematics, Gaze & Idle Behavior (`source/src/reactions.c`)
@@ -133,8 +134,11 @@ Defines all shared state and configuration interfaces between the Win32 shell, s
 - **Adaptive Timer (`miso_recommended_interval_ms`):** Runs at `16 ms` (~60 FPS) during active typing/mouse/animations, relaxes to `28 ms` / `45 ms` when lightly active/idle, and drops to `100 ms` (10 FPS) once asleep.
 
 ### 4. 3D Software Rasterizer & 2D Overlays (`source/src/render.c`)
-- **Banded 2x SSAA Pipeline (`miso_render_scene`):** Renders triangles into `BAND_OUT_H = 32` (`64` supersampled rows per band) with `MAX_VERTICES = 1536`, `MAX_INDICES = 8192`, and a 16-bit depth buffer, then `2x2` box-filters down to premultiplied BGRA and frees/trims caches cleanly (`miso_render_trim`) when idle/asleep.
-- **Procedural Coats & Geometry:** Synthesizes `128 x 128` body and head fur textures (`PAT_TABBY`, `PAT_CALICO`, `PAT_POINTS`, `PAT_BICOLOR`, `PAT_SPOTTED`), lathe/spline torso, Catmull-Rom tail, quadratic front arms, animated 60-key desk + mouse, 3D eyewear (`draw_eyewear`), and an 8-neighbor sticker rim outline pass.
+- **Banded 2x SSAA Pipeline (`miso_render_scene`):** Renders triangles into `BAND_OUT_H = 32` (`64` supersampled rows per band) with `MAX_VERTICES = 1536`, `MAX_INDICES = 8192`, and a 16-bit depth buffer, then `2x2` box-filters down to premultiplied BGRA and frees/trims caches cleanly (`miso_render_trim`) when idle/asleep. Adjusts vertical camera headroom (`setup_camera`) when headwear is active so hats and antlers frame without clipping.
+- **Procedural Coats & Geometry:** Synthesizes `128 x 128` body and head fur textures (`PAT_TABBY`, `PAT_CALICO`, `PAT_POINTS`, `PAT_BICOLOR`, `PAT_SPOTTED`), torso surface lathe (`eval_body_slice` / `build_body_mesh`), Catmull-Rom tail, quadratic front arms, animated 60-key desk + mouse, 3D eyewear (`draw_eyewear`), and an 8-neighbor sticker rim outline pass.
+- **3D Festive Headwear & Scarves:**
+  - `draw_scarf` conforms a U-draped ribbed knit collar directly around the torso's neck surface (`eval_body_slice`), paired with a striped hanging chest tail clearing the right upper arm and 7 matching tassels.
+  - `draw_headwear` builds brow- and temple-arching hats (`eval_hat_arch`)—plush-brimmed Santa cap with drooping pom-pom, pointed Elf hat with 10-tooth crimson zigzag trim and gold jingle bell, frosted pastel-blue seam-ribbed knit beanie, and a temple-to-temple crimson/gold Reindeer headband with branched rounded antlers. Full hats (`HAT_SANTA`, `HAT_ELF`, `HAT_BEANIE`) hide ears and tabby forehead marks cleanly, while antlers leave ears visible; `draw_reindeer_nose` adds an independent glossy red Rudolph nose below the glasses bridge.
 - **GDI Unicode Glyph Cache (`GLYPH_CACHE_MAX = 96`):** Rasterizes `Segoe UI Bold` Unicode strings (floating key chips, custom nameplate pill, sleeping `Zzz`, speech bubbles, and 3D keycap legends) with padding for RTL Arabic ligatures.
 
 ### 5. Mechanical Audio Engine (`source/src/sound.c`)

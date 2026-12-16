@@ -238,6 +238,36 @@ void miso_glasses_swatch(int glasses_color, uint32_t *c1, uint32_t *c2) {
     *c2 = GLASSES_COLORS[glasses_color].accent;
 }
 
+void miso_hat_swatch(int style, uint32_t *c1, uint32_t *c2, uint32_t *c3, int *kind) {
+    static const struct { int kind; uint32_t c1, c2, c3; } tbl[HAT_COUNT] = {
+        { 0, 0xFF3A3A40u, 0xFF3A3A40u, 0xFF3A3A40u }, /* HAT_NONE */
+        { 1, 0xFFCC2424u, 0xFFF6F4EEu, 0xFFCC2424u }, /* HAT_SANTA */
+        { 2, 0xFF227B3Eu, 0xFFCC2424u, 0xFFEAB834u }, /* HAT_ELF */
+        { 2, 0xFF8C5630u, 0xFFB02222u, 0xFFDC1E1Eu }, /* HAT_REINDEER */
+        { 1, 0xFF96C8E8u, 0xFFF6F7FAu, 0xFF96C8E8u }  /* HAT_BEANIE */
+    };
+    if (style < 0 || style >= HAT_COUNT) style = 0;
+    *kind = tbl[style].kind;
+    *c1 = tbl[style].c1;
+    *c2 = tbl[style].c2;
+    *c3 = tbl[style].c3;
+}
+
+void miso_scarf_swatch(int style, uint32_t *c1, uint32_t *c2, uint32_t *c3, int *kind) {
+    static const struct { int kind; uint32_t c1, c2, c3; } tbl[SCARF_COUNT] = {
+        { 0, 0xFF3A3A40u, 0xFF3A3A40u, 0xFF3A3A40u }, /* SCARF_NONE */
+        { 1, 0xFFCC2424u, 0xFFF6F4EEu, 0xFFCC2424u }, /* SCARF_SANTA */
+        { 1, 0xFF227B3Eu, 0xFFCC2424u, 0xFF227B3Eu }, /* SCARF_ELF */
+        { 2, 0xFF247D40u, 0xFFD02828u, 0xFFF6F4EEu }, /* SCARF_REINDEER */
+        { 1, 0xFF96C8E8u, 0xFFF6F7FAu, 0xFF96C8E8u }  /* SCARF_FROSTY */
+    };
+    if (style < 0 || style >= SCARF_COUNT) style = 0;
+    *kind = tbl[style].kind;
+    *c1 = tbl[style].c1;
+    *c2 = tbl[style].c2;
+    *c3 = tbl[style].c3;
+}
+
 /* --- Cached buffers & textures --- */
 static struct {
     int rw, rh, band_h;
@@ -581,15 +611,15 @@ static struct {
     float aspect;
 } cam;
 
-static void setup_camera(float spin, int rw, int rh) {
-    Vec3 target = v3(0.0f, 1.38f, 0.45f);
+static void setup_camera(float spin, int rw, int rh, int has_hat) {
+    Vec3 target = v3(0.0f, has_hat ? 1.48f : 1.38f, 0.45f);
     cam.cam_pos = v3(
         sinf(spin) * 9.2f,
         4.55f,
         cosf(spin) * 9.2f + (1.0f - cosf(spin)) * 0.45f
     );
     cam.aspect = (float)rw / (float)rh;
-    float fov_deg = cam.aspect < 1.0f ? 38.0f : 31.0f;
+    float fov_deg = cam.aspect < 1.0f ? (has_hat ? 39.5f : 38.0f) : (has_hat ? 32.5f : 31.0f);
     cam.half_h = tanf(fov_deg * PI_F / 360.0f);
     cam.cam_fwd = v3_norm(v3_sub(target, cam.cam_pos));
     cam.cam_right = v3_norm(v3_cross(cam.cam_fwd, v3(0, 1, 0)));
@@ -1009,21 +1039,26 @@ static void build_rounded_lens(float w, float h, float r, float d, uint32_t col)
     }
 }
 
+static void eval_body_slice(float y, float neck_w, float shoulder_w, float *out_rx, float *out_rz, float *out_zc) {
+    float cap = sqrtf(1.0f - powf(1.0f - (y / 0.12f > 1.0f ? 1.0f : y / 0.12f), 2.0f));
+    float sx = (1.0f + (neck_w - 1.0f) * smoothstepf(1.15f, 1.95f, y)) *
+               (1.0f + (shoulder_w - 1.0f) * smoothstepf(0.55f, 1.4f, y) * (1.0f - smoothstepf(1.6f, 2.25f, y))) *
+               (1.0f + 0.34f * smoothstepf(1.72f, 2.2f, y));
+    float sz = 1.0f + (sx / (1.0f + 0.34f * smoothstepf(1.72f, 2.2f, y)) - 1.0f) * 0.3f;
+    float dome = 1.0f - 0.8f * smoothstepf(2.17f, 2.46f, y);
+    *out_rx = body_rx(y) * sx * cap * dome;
+    *out_rz = ((body_zf(y) - body_zb(y)) * 0.5f) * sz * cap * dome;
+    *out_zc = (body_zf(y) + body_zb(y)) * 0.5f + 0.1f * (1.0f - dome);
+}
+
 static void build_body_mesh(float neck_w, float shoulder_w) {
     mesh_reset();
     const int useg = 40, vseg = 30;
     for (int j = 0; j <= vseg; ++j) {
         float v = (float)j / (float)vseg;
         float y = v * 2.5f;
-        float cap = sqrtf(1.0f - powf(1.0f - (y / 0.12f > 1.0f ? 1.0f : y / 0.12f), 2.0f));
-        float sx = (1.0f + (neck_w - 1.0f) * smoothstepf(1.15f, 1.95f, y)) *
-                   (1.0f + (shoulder_w - 1.0f) * smoothstepf(0.55f, 1.4f, y) * (1.0f - smoothstepf(1.6f, 2.25f, y))) *
-                   (1.0f + 0.34f * smoothstepf(1.72f, 2.2f, y));
-        float sz = 1.0f + (sx / (1.0f + 0.34f * smoothstepf(1.72f, 2.2f, y)) - 1.0f) * 0.3f;
-        float dome = 1.0f - 0.8f * smoothstepf(2.17f, 2.46f, y);
-        float rx = body_rx(y) * sx * cap * dome;
-        float rz = ((body_zf(y) - body_zb(y)) * 0.5f) * sz * cap * dome;
-        float zc = (body_zf(y) + body_zb(y)) * 0.5f + 0.1f * (1.0f - dome);
+        float rx, rz, zc;
+        eval_body_slice(y, neck_w, shoulder_w, &rx, &rz, &zc);
         for (int i = 0; i <= useg; ++i) {
             float u = (float)i / (float)useg;
             float a = u * PI_F * 2.0f;
@@ -1859,6 +1894,565 @@ static void draw_eyewear_instance(const Mat4 *head_xf, int style, int color_idx,
     (void)hinge_l; (void)hinge_r;
 }
 
+/* --- Festive headwear, scarves, and reindeer nose --- */
+
+typedef struct {
+    float x, y, z;
+    float rx, rz;
+} ConeCtrl;
+
+static void sample_cone_ctrl(const ConeCtrl *pts, int npts, float t, ConeCtrl *out) {
+    if (t <= 0.0f) { *out = pts[0]; return; }
+    if (t >= 1.0f) { *out = pts[npts - 1]; return; }
+    float f = t * (float)(npts - 1);
+    int i1 = (int)f;
+    if (i1 >= npts - 1) i1 = npts - 2;
+    int i0 = i1 > 0 ? i1 - 1 : 0;
+    int i2 = i1 + 1;
+    int i3 = i1 + 2 < npts ? i1 + 2 : npts - 1;
+    float u = f - (float)i1;
+    float u2 = u * u, u3 = u2 * u;
+    #define CR_INTERP(field) (0.5f * ( \
+        (2.0f * pts[i1].field) + \
+        (-pts[i0].field + pts[i2].field) * u + \
+        (2.0f * pts[i0].field - 5.0f * pts[i1].field + 4.0f * pts[i2].field - pts[i3].field) * u2 + \
+        (-pts[i0].field + 3.0f * pts[i1].field - 3.0f * pts[i2].field + pts[i3].field) * u3))
+    out->x  = CR_INTERP(x);
+    out->y  = CR_INTERP(y);
+    out->z  = CR_INTERP(z);
+    out->rx = CR_INTERP(rx);
+    out->rz = CR_INTERP(rz);
+    #undef CR_INTERP
+    if (out->rx < 0.015f) out->rx = 0.015f;
+    if (out->rz < 0.015f) out->rz = 0.015f;
+}
+
+static void eval_hat_arch(float phi, float y_front, float y_side, float *out_y, float *out_rx, float *out_rz) {
+    float cp = cosf(phi);
+    float front = cp > 0.0f ? cp : 0.0f;
+    float w = front * front * (2.0f - front);
+    float y = y_side + (y_front - y_side) * w;
+    float sy = sqrtf(clampf(1.0f - (y / 0.66f) * (y / 0.66f), 0.06f, 1.0f));
+    *out_y = y;
+    *out_rx = 0.86f * sy;
+    *out_rz = 0.70f * sy;
+}
+
+static void build_arched_cuff(
+    float y_front, float y_side,
+    float pad, float thick_r, float height_u,
+    float fluff_amp, int fluff_freq,
+    int n_stripes, int n_tube,
+    const uint32_t *pal, int pal_len)
+{
+    mesh_reset();
+    for (int st = 0; st < n_stripes; ++st) {
+        uint32_t bc = pal[st % pal_len];
+        uint32_t dc = scale_col(bc, 0.88f);
+        for (int k = 0; k <= 1; ++k) {
+            float phi = ((float)(st + k) / (float)n_stripes) * PI_F * 2.0f;
+            float sp = sinf(phi), cp = cosf(phi);
+            float ya, rx_h, rz_h;
+            eval_hat_arch(phi, y_front, y_side, &ya, &rx_h, &rz_h);
+            float fluff = fluff_amp * (0.65f * sinf(phi * (float)fluff_freq) + 0.35f * cosf(phi * (float)(fluff_freq + 5)));
+            float crx = rx_h + pad;
+            float crz = rz_h + pad;
+            Vec3 r_dir = v3_norm(v3(sp * crz, 0.0f, cp * crx));
+            int rbase = g.vcount;
+            for (int j = 0; j <= n_tube; ++j) {
+                float th = ((float)j / (float)n_tube) * PI_F * 2.0f;
+                float ct = cosf(th), sth = sinf(th);
+                float tr = thick_r + fluff * (0.5f + 0.5f * ct);
+                float tu = height_u + fluff * 0.55f;
+                float px = crx * sp + r_dir.x * (tr * ct);
+                float pz = crz * cp + r_dir.z * (tr * ct);
+                float py = ya + height_u * 0.55f + tu * sth;
+                float sh = clampf(0.50f + 0.45f * sth + 0.25f * ct, 0.0f, 1.0f);
+                add_v(v3(px, py, pz), (float)(st + k) / (float)n_stripes, (float)j / (float)n_tube, lerp_col(dc, bc, sh));
+            }
+            if (k == 1) {
+                int pbase = rbase - (n_tube + 1);
+                for (int j = 0; j < n_tube; ++j) {
+                    int a = pbase + j, b = rbase + j, c = rbase + j + 1, d = pbase + j + 1;
+                    add_tri(a, b, c);
+                    add_tri(a, c, d);
+                }
+            }
+        }
+    }
+}
+
+static void build_arched_drooping_cone(
+    const ConeCtrl *pts, int npts,
+    float y_front, float y_side, float base_pad,
+    int rings, int segs, uint32_t base_col, uint32_t fold_col)
+{
+    mesh_reset();
+    for (int i = 0; i <= rings; ++i) {
+        float t = (float)i / (float)rings;
+        ConeCtrl c;
+        sample_cone_ctrl(pts, npts, t, &c);
+        float blend_arch = 1.0f - smoothstepf(0.0f, 0.34f, t);
+        float fold_shade = 0.32f * sinf(t * PI_F);
+        uint32_t rc = lerp_col(base_col, fold_col, fold_shade);
+        int base = g.vcount;
+        for (int j = 0; j <= segs; ++j) {
+            /* phi = 0 is +Z front to match eval_hat_arch */
+            float phi = ((float)j / (float)segs) * PI_F * 2.0f;
+            float sp = sinf(phi), cp = cosf(phi);
+            float ya, rx_h, rz_h;
+            eval_hat_arch(phi, y_front, y_side, &ya, &rx_h, &rz_h);
+            float bx = (rx_h + base_pad) * sp;
+            float bz = (rz_h + base_pad) * cp;
+            float by = ya + 0.05f;
+            float cx_p = c.x + c.rx * sp;
+            float cz_p = c.z + c.rz * cp;
+            float cy_p = c.y;
+            float vx = cx_p + (bx - cx_p) * blend_arch;
+            float vy = cy_p + (by - cy_p) * blend_arch;
+            float vz = cz_p + (bz - cz_p) * blend_arch;
+            uint32_t vc = lerp_col(rc, fold_col, 0.14f * (1.0f - sp));
+            add_v(v3(vx, vy, vz), (float)j / (float)segs, t, vc);
+        }
+        if (i > 0) {
+            int prev = base - (segs + 1);
+            for (int j = 0; j < segs; ++j) {
+                int a = prev + j, b = prev + j + 1;
+                int c_v = base + j + 1, d = base + j;
+                add_tri(a, b, c_v);
+                add_tri(a, c_v, d);
+            }
+        }
+    }
+}
+
+static void build_tapered_tube(const Vec3 *pts, int npts, int segs, float r0, float r1, uint32_t col) {
+    mesh_reset();
+    int rings = (npts - 1) * 5;
+    if (rings < 4) rings = 4;
+    Vec3 up_ref = v3(0.0f, 0.0f, 1.0f);
+    for (int i = 0; i <= rings; ++i) {
+        float t = (float)i / (float)rings;
+        float f = t * (float)(npts - 1);
+        int i1 = (int)f;
+        if (i1 >= npts - 1) i1 = npts - 2;
+        int i0 = i1 > 0 ? i1 - 1 : 0;
+        int i2 = i1 + 1;
+        int i3 = i1 + 2 < npts ? i1 + 2 : npts - 1;
+        float u = f - (float)i1;
+        float u2 = u * u, u3 = u2 * u;
+        Vec3 p;
+        #define CR_P(f_c) (0.5f * ((2.0f * pts[i1].f_c) + (-pts[i0].f_c + pts[i2].f_c) * u + \
+            (2.0f * pts[i0].f_c - 5.0f * pts[i1].f_c + 4.0f * pts[i2].f_c - pts[i3].f_c) * u2 + \
+            (-pts[i0].f_c + 3.0f * pts[i1].f_c - 3.0f * pts[i2].f_c + pts[i3].f_c) * u3))
+        p.x = CR_P(x); p.y = CR_P(y); p.z = CR_P(z);
+        #undef CR_P
+        float dt = 0.02f;
+        float t_next = clampf(t + dt, 0.0f, 1.0f);
+        float f2 = t_next * (float)(npts - 1);
+        int j1 = (int)f2; if (j1 >= npts - 1) j1 = npts - 2;
+        int j0 = j1 > 0 ? j1 - 1 : 0, j2 = j1 + 1, j3 = j1 + 2 < npts ? j1 + 2 : npts - 1;
+        float v = f2 - (float)j1, v2 = v * v, v3_u = v2 * v;
+        Vec3 p2;
+        #define CR_P2(f_c) (0.5f * ((2.0f * pts[j1].f_c) + (-pts[j0].f_c + pts[j2].f_c) * v + \
+            (2.0f * pts[j0].f_c - 5.0f * pts[j1].f_c + 4.0f * pts[j2].f_c - pts[j3].f_c) * v2 + \
+            (-pts[j0].f_c + 3.0f * pts[j1].f_c - 3.0f * pts[j2].f_c + pts[j3].f_c) * v3_u))
+        p2.x = CR_P2(x); p2.y = CR_P2(y); p2.z = CR_P2(z);
+        #undef CR_P2
+        Vec3 tang = v3_sub(p2, p);
+        float tlen = sqrtf(tang.x * tang.x + tang.y * tang.y + tang.z * tang.z);
+        if (tlen < 1e-5f) tang = v3(0.0f, 1.0f, 0.0f);
+        else tang = v3(tang.x / tlen, tang.y / tlen, tang.z / tlen);
+        if (fabsf(tang.x * up_ref.x + tang.y * up_ref.y + tang.z * up_ref.z) > 0.92f) {
+            up_ref = v3(1.0f, 0.0f, 0.0f);
+        }
+        Vec3 side = v3_norm(v3_cross(up_ref, tang));
+        Vec3 binorm = v3_cross(tang, side);
+        float rad = r0 + (r1 - r0) * t;
+        int base = g.vcount;
+        for (int s = 0; s <= segs; ++s) {
+            float a = ((float)s / (float)segs) * PI_F * 2.0f;
+            float ca = cosf(a), sa = sinf(a);
+            Vec3 vp = v3(
+                p.x + (side.x * ca + binorm.x * sa) * rad,
+                p.y + (side.y * ca + binorm.y * sa) * rad,
+                p.z + (side.z * ca + binorm.z * sa) * rad
+            );
+            add_v(vp, (float)s / (float)segs, t, col);
+        }
+        if (i > 0) {
+            int prev = base - (segs + 1);
+            for (int s = 0; s < segs; ++s) {
+                int a = prev + s, b = prev + s + 1;
+                int c_v = base + s + 1, d = base + s;
+                add_tri(a, c_v, b);
+                add_tri(a, d, c_v);
+            }
+        }
+    }
+}
+
+static void draw_scarf(const Mat4 *torso_xf, float neck_w, float shoulder_w, int style) {
+    if (style <= SCARF_NONE || style >= SCARF_COUNT) return;
+
+    /* Per-outfit collar ring sequence, 5-stripe hanging tail, and matching fringe color */
+    static const uint32_t seq_santa[2]    = { 0xFFCC2424u, 0xFFF7F5F0u };
+    static const uint32_t seq_elf[2]      = { 0xFF237D40u, 0xFFCC2424u };
+    static const uint32_t seq_reindeer[6] = { 0xFF237D40u, 0xFF237D40u, 0xFF237D40u, 0xFFF7F5F0u, 0xFFD02828u, 0xFFF7F5F0u };
+    static const uint32_t seq_frosty[2]   = { 0xFF8EC5E8u, 0xFFF7F8FCu };
+
+    static const uint32_t tail_santa[5]    = { 0xFFF7F5F0u, 0xFFCC2424u, 0xFFF7F5F0u, 0xFFCC2424u, 0xFFCC2424u };
+    static const uint32_t tail_elf[5]      = { 0xFFCC2424u, 0xFF237D40u, 0xFFCC2424u, 0xFF237D40u, 0xFF237D40u };
+    static const uint32_t tail_reindeer[5] = { 0xFF237D40u, 0xFFF7F5F0u, 0xFFD02828u, 0xFFF7F5F0u, 0xFF237D40u };
+    static const uint32_t tail_frosty[5]   = { 0xFFF7F8FCu, 0xFF8EC5E8u, 0xFFF7F8FCu, 0xFF8EC5E8u, 0xFF8EC5E8u };
+
+    const uint32_t *seq = seq_santa;
+    const uint32_t *tail_seq = tail_santa;
+    int seq_len = 2, n_stripes = 26;
+    uint32_t fringe_col = 0xFFBA1E1Eu;
+
+    if (style == SCARF_ELF) {
+        seq = seq_elf; tail_seq = tail_elf; seq_len = 2; n_stripes = 26; fringe_col = 0xFF1F7038u;
+    } else if (style == SCARF_REINDEER) {
+        seq = seq_reindeer; tail_seq = tail_reindeer; seq_len = 6; n_stripes = 36; fringe_col = 0xFF1F7038u;
+    } else if (style == SCARF_FROSTY) {
+        seq = seq_frosty; tail_seq = tail_frosty; seq_len = 2; n_stripes = 26; fringe_col = 0xFF7CB7DFu;
+    }
+
+    /* 1. Plush body-hugging curved neck warmer (conforms tightly to actual cat neck/shoulders) */
+    mesh_reset();
+    static const float prof_v[6]   = { 0.00f, 0.22f, 0.50f, 0.78f, 1.00f, 0.00f };
+    static const float prof_pad[6] = { 0.012f, 0.095f, 0.072f, 0.098f, 0.012f, 0.012f };
+    static const float prof_shd[6] = { 0.78f, 0.99f, 0.85f, 0.97f, 0.76f, 0.78f };
+
+    for (int st = 0; st < n_stripes; ++st) {
+        uint32_t col = seq[st % seq_len];
+        for (int k = 0; k <= 1; ++k) {
+            float phi = ((float)(st + k) / (float)n_stripes) * PI_F * 2.0f;
+            float sp = sinf(phi), cp = cosf(phi);
+            float drape = 0.5f + 0.5f * cp;
+            float y_top = 1.72f - 0.075f * drape;
+            float y_bot = 1.47f - 0.140f * drape;
+            int rbase = g.vcount;
+            for (int p = 0; p < 6; ++p) {
+                float py = y_top + (y_bot - y_top) * prof_v[p];
+                float rx, rz, zc;
+                eval_body_slice(py, neck_w, shoulder_w, &rx, &rz, &zc);
+                float crx = rx + prof_pad[p];
+                float crz = rz + prof_pad[p];
+                Vec3 pos = v3(sp * crx, py, zc + cp * crz);
+                float side_sh = clampf(0.88f + 0.12f * cp, 0.72f, 1.0f);
+                uint32_t vc = scale_col(col, prof_shd[p] * side_sh);
+                add_v(pos, (float)(st + k) / (float)n_stripes, prof_v[p], vc);
+            }
+            if (k == 1) {
+                int pbase = rbase - 6;
+                for (int p = 0; p < 5; ++p) {
+                    int a = pbase + p, b = rbase + p, c = rbase + p + 1, d = pbase + p + 1;
+                    add_tri(a, b, c);
+                    add_tri(a, c, d);
+                }
+            }
+        }
+    }
+    draw_mesh(torso_xf, CULL_NONE, 0.0f, NULL, 1);
+
+    /* 2. Wide, flat draped striped tail arching cleanly over the chest & right upper arm */
+    mesh_reset();
+    const int tail_stripes = 5;
+    const int w_segs = 14;
+    for (int st = 0; st < tail_stripes; ++st) {
+        uint32_t sc = tail_seq[st];
+        uint32_t dark_sc = scale_col(sc, 0.84f);
+        for (int k = 0; k < 2; ++k) {
+            float t = (float)(st + k) / (float)tail_stripes;
+            float cy = 1.52f - t * 0.48f;
+            float rx, rz, zc;
+            eval_body_slice(cy, neck_w, shoulder_w, &rx, &rz, &zc);
+            float cx = 0.27f + t * 0.14f;
+            float hw = 0.165f + t * 0.030f;
+            int base = g.vcount;
+            for (int j = 0; j <= w_segs; ++j) {
+                float a = ((float)j / (float)w_segs) * PI_F * 2.0f;
+                float u_x = cosf(a);
+                float u_z = sinf(a);
+                float px = cx + hw * u_x;
+                float nx = clampf(px / (rx > 0.05f ? rx : 0.05f), -0.94f, 0.94f);
+                float z_surf = zc + rz * sqrtf(1.0f - nx * nx);
+                /* Arm mesh reaches z ~0.68..0.74 around x=0.15..0.38; clear it where overlapping, hug chest outside */
+                float arm_dx = (px - 0.26f) / 0.24f;
+                float arm_bulge = clampf(1.0f - arm_dx * arm_dx, 0.0f, 1.0f);
+                float z_clear = 0.62f + 0.09f * t + 0.07f * arm_bulge;
+                float z_base = (z_surf + 0.08f) > z_clear ? (z_surf + 0.08f) : z_clear;
+                float pz = z_base + (u_z > 0.0f ? 0.038f * u_z : 0.014f * u_z);
+                uint32_t vc = (u_z < 0.0f) ? dark_sc : sc;
+                add_v(v3(px, cy, pz), (float)j / (float)w_segs, t, vc);
+            }
+            if (k == 1) {
+                int prev = base - (w_segs + 1);
+                for (int j = 0; j < w_segs; ++j) {
+                    int a = prev + j, b = prev + j + 1, c_v = base + j + 1, d = base + j;
+                    add_tri(a, b, c_v);
+                    add_tri(a, c_v, d);
+                }
+            }
+        }
+    }
+    draw_mesh(torso_xf, CULL_NONE, 0.0f, NULL, 1);
+
+    /* 3. 7 neat matching fringe tassels anchored cleanly at tail bottom */
+    mesh_reset();
+    float bot_y = 1.04f;
+    float rx_b, rz_b, zc_b;
+    eval_body_slice(bot_y, neck_w, shoulder_w, &rx_b, &rz_b, &zc_b);
+    for (int f = 0; f < 7; ++f) {
+        float u = ((float)f - 3.0f) * 0.056f;
+        float bx = 0.41f + u;
+        float nx = clampf(bx / (rx_b > 0.05f ? rx_b : 0.05f), -0.94f, 0.94f);
+        float z_surf = zc_b + rz_b * sqrtf(1.0f - nx * nx);
+        float arm_dx = (bx - 0.26f) / 0.24f;
+        float arm_bulge = clampf(1.0f - arm_dx * arm_dx, 0.0f, 1.0f);
+        float z_clear = 0.71f + 0.07f * arm_bulge;
+        float bz = ((z_surf + 0.08f) > z_clear ? (z_surf + 0.08f) : z_clear) + 0.014f;
+        append_3d_bar(v3(bx, bot_y + 0.015f, bz), v3(bx + 0.016f, bot_y - 0.11f, bz + 0.010f),
+                      0.012f, 0.015f, fringe_col, scale_col(fringe_col, 0.80f));
+    }
+    draw_mesh(torso_xf, CULL_NONE, 0.0f, NULL, 1);
+}
+
+static void draw_reindeer_nose(const Mat4 *head_xf, int enabled) {
+    if (!enabled) return;
+    /* Plump glossy cherry-red Rudolph nose sitting neatly below glasses bridge */
+    build_sphere(1.0f, 18, 12, 0xFFDC1E1Eu, 0, PI_F * 2.0f, 0, PI_F);
+    Mat4 nose_xf = mat4_mul(*head_xf, mat4_mul(mat4_translate(0.0f, 0.025f, 0.720f), mat4_scale(0.112f, 0.100f, 0.095f)));
+    draw_mesh(&nose_xf, CULL_BACK, 0.1f, NULL, 0);
+
+    build_sphere(1.0f, 10, 8, 0xFFFFBABAu, 0, PI_F * 2.0f, 0, PI_F);
+    Mat4 shine_xf = mat4_mul(*head_xf, mat4_mul(mat4_translate(-0.036f, 0.062f, 0.802f), mat4_scale(0.030f, 0.024f, 0.022f)));
+    draw_mesh(&shine_xf, CULL_BACK, 0.2f, NULL, 0);
+}
+
+static void draw_headwear(const Mat4 *head_xf, int style) {
+    if (style <= HAT_NONE || style >= HAT_COUNT) return;
+
+    if (style == HAT_SANTA) {
+        static const uint32_t santa_cuff[1] = { 0xFFF7F5F0u };
+        static const ConeCtrl santa_cone[7] = {
+            { 0.00f, 0.45f, -0.02f, 0.72f, 0.57f },
+            { 0.04f, 0.72f, -0.03f, 0.59f, 0.47f },
+            { 0.24f, 0.96f, -0.04f, 0.42f, 0.34f },
+            { 0.58f, 1.04f, -0.04f, 0.26f, 0.22f },
+            { 0.89f, 0.81f, -0.02f, 0.15f, 0.13f },
+            { 1.03f, 0.45f,  0.02f, 0.07f, 0.07f },
+            { 1.06f, 0.25f,  0.04f, 0.02f, 0.02f }
+        };
+        /* Relaxed curving red cap + arched brow/temple white cuff that clears glasses + big cheek pom-pom */
+        build_arched_drooping_cone(santa_cone, 7, 0.45f, 0.31f, 0.03f, 20, 24, 0xFFCC2222u, 0xFFA21717u);
+        draw_mesh(head_xf, CULL_NONE, 0.0f, NULL, 1);
+
+        build_arched_cuff(0.45f, 0.31f, 0.035f, 0.095f, 0.120f, 0.016f, 10, 28, 10, santa_cuff, 1);
+        draw_mesh(head_xf, CULL_NONE, 0.0f, NULL, 1);
+
+        build_sphere(1.0f, 16, 12, 0xFFF7F5F0u, 0, PI_F * 2.0f, 0, PI_F);
+        Mat4 pom_xf = mat4_mul(*head_xf, mat4_mul(mat4_translate(1.08f, 0.17f, 0.05f), mat4_scale(0.195f, 0.195f, 0.195f)));
+        draw_mesh(&pom_xf, CULL_BACK, 0.0f, NULL, 0);
+    }
+    else if (style == HAT_ELF) {
+        static const ConeCtrl elf_cone[7] = {
+            {  0.00f, 0.44f, -0.02f, 0.72f, 0.57f },
+            {  0.01f, 0.73f, -0.03f, 0.58f, 0.46f },
+            {  0.18f, 1.00f, -0.04f, 0.39f, 0.32f },
+            {  0.54f, 1.07f, -0.04f, 0.22f, 0.19f },
+            {  0.88f, 0.84f, -0.01f, 0.11f, 0.10f },
+            {  1.03f, 0.50f,  0.02f, 0.05f, 0.05f },
+            {  1.06f, 0.33f,  0.04f, 0.02f, 0.02f }
+        };
+        /* Forest-green elf cap curving naturally rightward */
+        build_arched_drooping_cone(elf_cone, 7, 0.44f, 0.30f, 0.025f, 20, 24, 0xFF227B3Eu, 0xFF195C2Eu);
+        draw_mesh(head_xf, CULL_NONE, 0.0f, NULL, 1);
+
+        /* Sculpted conformal crimson zigzag trim clearing glasses frames cleanly */
+        mesh_reset();
+        const int n_teeth = 10;
+        uint32_t red_hi = 0xFFD82828u, red_lo = 0xFFB01C1Cu;
+        for (int t = 0; t < n_teeth; ++t) {
+            float p_c = ((float)t / (float)n_teeth) * PI_F * 2.0f;
+            float p_l = (((float)t - 0.5f) / (float)n_teeth) * PI_F * 2.0f;
+            float p_r = (((float)t + 0.5f) / (float)n_teeth) * PI_F * 2.0f;
+            float y_l, rxl, rzl, y_c, rxc, rzc, y_r, rxr, rzr;
+            eval_hat_arch(p_l, 0.44f, 0.30f, &y_l, &rxl, &rzl);
+            eval_hat_arch(p_c, 0.44f, 0.30f, &y_c, &rxc, &rzc);
+            eval_hat_arch(p_r, 0.44f, 0.30f, &y_r, &rxr, &rzr);
+
+            float pad_b = 0.055f;
+            float pad_v = 0.055f;
+            float pad_p = 0.036f;
+            Vec3 bl = v3((rxl + pad_b) * sinf(p_l), y_l, (rzl + pad_b) * cosf(p_l));
+            Vec3 bm = v3((rxc + pad_b) * sinf(p_c), y_c, (rzc + pad_b) * cosf(p_c));
+            Vec3 br = v3((rxr + pad_b) * sinf(p_r), y_r, (rzr + pad_b) * cosf(p_r));
+
+            Vec3 vl_top = v3((rxl + pad_v) * sinf(p_l), y_l + 0.11f, (rzl + pad_v) * cosf(p_l));
+            Vec3 vr_top = v3((rxr + pad_v) * sinf(p_r), y_r + 0.11f, (rzr + pad_v) * cosf(p_r));
+            Vec3 pk     = v3((rxc + pad_p) * sinf(p_c), y_c + 0.29f, (rzc + pad_p) * cosf(p_c));
+
+            int i_bl = add_v(bl, 0.0f, 0.0f, red_lo);
+            int i_bm = add_v(bm, 0.5f, 0.0f, red_lo);
+            int i_br = add_v(br, 1.0f, 0.0f, red_lo);
+            int i_lt = add_v(vl_top, 0.0f, 0.45f, red_hi);
+            int i_rt = add_v(vr_top, 1.0f, 0.45f, red_hi);
+            int i_pk = add_v(pk, 0.5f, 1.0f, red_hi);
+
+            add_tri(i_bl, i_bm, i_lt);
+            add_tri(i_bm, i_rt, i_br);
+            add_tri(i_lt, i_bm, i_pk);
+            add_tri(i_bm, i_rt, i_pk);
+        }
+        draw_mesh(head_xf, CULL_NONE, 0.0f, NULL, 1);
+
+        /* Prominent gold jingle bell beside right cheek */
+        build_sphere(1.0f, 16, 12, 0xFFEBB632u, 0, PI_F * 2.0f, 0, PI_F);
+        Mat4 bell_xf = mat4_mul(*head_xf, mat4_mul(mat4_translate(1.07f, 0.25f, 0.04f), mat4_scale(0.148f, 0.148f, 0.148f)));
+        draw_mesh(&bell_xf, CULL_BACK, 0.0f, NULL, 0);
+
+        mesh_reset();
+        append_3d_bar(v3(0.98f, 0.19f, 0.165f), v3(1.15f, 0.21f, 0.165f), 0.015f, 0.02f, 0xFF4A3008u, 0xFF332005u);
+        draw_mesh(head_xf, CULL_NONE, 0.1f, NULL, 1);
+
+        build_sphere(1.0f, 8, 6, 0xFF4A3008u, 0, PI_F * 2.0f, 0, PI_F);
+        Mat4 slit_dot = mat4_mul(*head_xf, mat4_mul(mat4_translate(1.07f, 0.20f, 0.178f), mat4_scale(0.028f, 0.028f, 0.020f)));
+        draw_mesh(&slit_dot, CULL_BACK, 0.15f, NULL, 0);
+
+        build_sphere(1.0f, 10, 8, 0xFFFFF6C8u, 0, PI_F * 2.0f, 0, PI_F);
+        Mat4 bell_hi = mat4_mul(*head_xf, mat4_mul(mat4_translate(1.015f, 0.305f, 0.155f), mat4_scale(0.038f, 0.032f, 0.024f)));
+        draw_mesh(&bell_hi, CULL_BACK, 0.15f, NULL, 0);
+    }
+    else if (style == HAT_REINDEER) {
+        /* Crimson + gold trim headband arching cleanly over upper brow above glasses */
+        static const Vec3 band_pts[7] = {
+            { -0.54f, 0.42f, 0.15f },
+            { -0.40f, 0.51f, 0.23f },
+            { -0.20f, 0.58f, 0.27f },
+            {  0.00f, 0.61f, 0.28f },
+            {  0.20f, 0.58f, 0.27f },
+            {  0.40f, 0.51f, 0.23f },
+            {  0.54f, 0.42f, 0.15f }
+        };
+        Vec3 band_hi[7], band_gold[7];
+        for (int i = 0; i < 7; ++i) {
+            float sx_p = band_pts[i].x / 0.86f;
+            float sy_p = band_pts[i].y / 0.66f;
+            float sz_p = band_pts[i].z / 0.70f;
+            float r = sqrtf(sx_p * sx_p + sy_p * sy_p + sz_p * sz_p);
+            float sc = (r > 1e-4f) ? (1.032f / r) : 1.0f;
+            band_hi[i] = v3(band_pts[i].x * sc, band_pts[i].y * sc, band_pts[i].z * sc);
+            band_gold[i] = v3(band_pts[i].x * sc * 0.99f, band_pts[i].y * sc - 0.032f, band_pts[i].z * sc + 0.012f);
+        }
+        build_tapered_tube(band_hi, 7, 10, 0.042f, 0.042f, 0xFFB82222u);
+        draw_mesh(head_xf, CULL_NONE, 0.0f, NULL, 1);
+
+        build_tapered_tube(band_gold, 7, 8, 0.018f, 0.018f, 0xFFE6AC38u);
+        draw_mesh(head_xf, CULL_NONE, 0.05f, NULL, 1);
+
+        /* V-spreading chunky rounded cartoon reindeer antlers matching reference pose */
+        for (int side = -1; side <= 1; side += 2) {
+            float sx = (float)side;
+            Vec3 stem[4] = {
+                { sx * 0.20f, 0.58f,  0.03f },
+                { sx * 0.34f, 0.82f,  0.00f },
+                { sx * 0.48f, 1.02f, -0.01f },
+                { sx * 0.54f, 1.15f,  0.01f }
+            };
+            build_tapered_tube(stem, 4, 12, 0.068f, 0.050f, 0xFF965A30u);
+            draw_mesh(head_xf, CULL_NONE, 0.0f, NULL, 1);
+
+            Vec3 tine_in[3] = {
+                { sx * 0.32f, 0.78f, 0.00f },
+                { sx * 0.24f, 0.94f, 0.04f },
+                { sx * 0.20f, 1.07f, 0.06f }
+            };
+            build_tapered_tube(tine_in, 3, 10, 0.054f, 0.046f, 0xFF965A30u);
+            draw_mesh(head_xf, CULL_NONE, 0.0f, NULL, 1);
+
+            Vec3 tine_out[3] = {
+                { sx * 0.41f, 0.89f, -0.01f },
+                { sx * 0.56f, 0.94f, -0.01f },
+                { sx * 0.65f, 1.04f,  0.01f }
+            };
+            build_tapered_tube(tine_out, 3, 10, 0.054f, 0.045f, 0xFF965A30u);
+            draw_mesh(head_xf, CULL_NONE, 0.0f, NULL, 1);
+
+            const Vec3 tips[3] = { stem[3], tine_in[2], tine_out[2] };
+            const float cap_r[3] = { 0.052f, 0.048f, 0.047f };
+            build_sphere(1.0f, 10, 8, 0xFF9C6036u, 0, PI_F * 2.0f, 0, PI_F);
+            for (int ti = 0; ti < 3; ++ti) {
+                Mat4 tx = mat4_mul(*head_xf, mat4_mul(mat4_translate(tips[ti].x, tips[ti].y, tips[ti].z), mat4_scale(cap_r[ti], cap_r[ti], cap_r[ti])));
+                draw_mesh(&tx, CULL_BACK, 0.0f, NULL, 0);
+            }
+        }
+    }
+    else if (style == HAT_BEANIE) {
+        static const uint32_t frosty_cuff[2] = { 0xFFF7F8FCu, 0xFFEAEFF6u };
+
+        /* 1. Arched white ribbed folded cuff clearing top of glasses frames */
+        build_arched_cuff(0.45f, 0.31f, 0.030f, 0.088f, 0.115f, 0.0f, 1, 28, 10, frosty_cuff, 2);
+        draw_mesh(head_xf, CULL_NONE, 0.0f, NULL, 1);
+
+        /* 2. Soft low-rounded pastel sky-blue knit dome with 8 subtle seam ribs */
+        mesh_reset();
+        const int segs = 32;
+        const int rings = 12;
+        uint32_t sky_col = 0xFF96CBEAu;
+        uint32_t top_col = 0xFFB0DAF4u;
+        uint32_t seam_col = 0xFF74ABD2u;
+        for (int i = 0; i <= rings; ++i) {
+            float t = (float)i / (float)rings;
+            float ang = t * (PI_F * 0.5f);
+            float ca = cosf(ang), sa = sinf(ang);
+            int base = g.vcount;
+            for (int j = 0; j <= segs; ++j) {
+                float phi = ((float)j / (float)segs) * PI_F * 2.0f;
+                float sp = sinf(phi), cp = cosf(phi);
+                float ya, rx_h, rz_h;
+                eval_hat_arch(phi, 0.45f, 0.31f, &ya, &rx_h, &rz_h);
+                float bx = (rx_h + 0.025f) * sp;
+                float bz = (rz_h + 0.025f) * cp;
+                float by = ya + 0.05f;
+
+                float r_scale = 0.96f * ca + 0.04f;
+                float vx_d = 0.77f * r_scale * sp;
+                float vz_d = -0.01f + 0.61f * r_scale * cp;
+                float vy_d = 0.44f + 0.50f * sa;
+
+                float b_w = 1.0f - smoothstepf(0.0f, 0.40f, t);
+                float vx = vx_d + (bx - vx_d) * b_w;
+                float vy = vy_d + (by - vy_d) * b_w;
+                float vz = vz_d + (bz - vz_d) * b_w;
+                if (i == rings) { vx = 0.0f; vz = -0.01f; vy = 0.94f; }
+
+                float seam_p = fabsf(sinf(phi * 4.0f));
+                float is_seam = seam_p < 0.14f ? (1.0f - seam_p / 0.14f) : 0.0f;
+                uint32_t vc = lerp_col(sky_col, top_col, t * 0.65f);
+                vc = lerp_col(vc, seam_col, is_seam * (1.0f - t * 0.45f) * 0.72f);
+                add_v(v3(vx, vy, vz), (float)j / (float)segs, t, vc);
+            }
+            if (i > 0) {
+                int prev = base - (segs + 1);
+                for (int j = 0; j < segs; ++j) {
+                    int a = prev + j, b = prev + j + 1, c_v = base + j + 1, d = base + j;
+                    add_tri(a, b, c_v);
+                    add_tri(a, c_v, d);
+                }
+            }
+        }
+        draw_mesh(head_xf, CULL_NONE, 0.0f, NULL, 1);
+
+        /* 3. Big fluffy white crown pom-pom */
+        build_sphere(1.0f, 16, 12, 0xFFF7F8FCu, 0, PI_F * 2.0f, 0, PI_F);
+        Mat4 pom_xf = mat4_mul(*head_xf, mat4_mul(mat4_translate(0.0f, 1.04f, -0.01f), mat4_scale(0.215f, 0.205f, 0.215f)));
+        draw_mesh(&pom_xf, CULL_BACK, 0.0f, NULL, 0);
+    }
+}
+
 static void draw_eyewear(const Mat4 *head_xf, const MisoState *s, float eye_y, float eye_spread) {
     if (s->opts.glasses_style != GLASSES_NONE && s->glasses_t < 0.90f) {
         draw_eyewear_instance(head_xf, s->opts.glasses_style, s->opts.glasses_color, eye_y, eye_spread, 1.0f);
@@ -1933,7 +2527,7 @@ void miso_render_scene(uint32_t *destination, int width, int height, const MisoS
     g.batch_count = 0;
     if (++g.frame_id == 0) g.frame_id = 1;
 
-    setup_camera(s->spin, rw, rh);
+    setup_camera(s->spin, rw, rh, s->opts.hat_style != HAT_NONE);
 
     const float body_w = 0.86f, body_h = 0.98f, neck_w = 1.31f, shoulder_w = 1.15f;
     const float head_size = 0.86f, head_w = 0.94f, head_h = 1.01f;
@@ -2079,6 +2673,7 @@ void miso_render_scene(uint32_t *destination, int width, int height, const MisoS
     Mat4 torso_xf = mat4_mul(body_root, mat4_mul(shear_m, mat4_scale(body_sx, body_sy, body_sz)));
     build_body_mesh(neck_w, shoulder_w);
     draw_mesh(&torso_xf, CULL_NONE, 0.0f, g.body_tex, 0);
+    draw_scarf(&torso_xf, neck_w, shoulder_w, s->opts.scarf_style);
 
     for (int side_i = 0; side_i < 2; ++side_i) {
         float side = side_i ? 1.0f : -1.0f;
@@ -2195,22 +2790,25 @@ void miso_render_scene(uint32_t *destination, int width, int height, const MisoS
     build_sphere(1.0f, 32, 22, 0xFFFFFFFFu, 0, PI_F * 2.0f, 0, PI_F);
     draw_mesh(&head_ball, CULL_BACK, 0.0f, g.head_tex, 0);
 
+    int hide_ears = (s->opts.hat_style == HAT_SANTA || s->opts.hat_style == HAT_ELF || s->opts.hat_style == HAT_BEANIE);
     float ear_tw = s->ear_tw;
     float ear_breath = sinf(s->phase * 0.9f) * 0.025f * (asleep ? 0.4f : 1.0f);
     float happy_ear = s->lid_dir < 0.0f ? 0.2f * smoothstepf(0.5f, 1.0f, s->lid) : 0.0f;
-    for (int ei = 0; ei < 2; ++ei) {
-        float es = ei ? 1.0f : -1.0f;
-        float rz = es < 0 ? (0.24f + happy_ear + ear_tw + ear_breath) : (-0.24f - happy_ear - ear_tw * 0.5f - ear_breath);
-        Mat4 em = mat4_mul(head_xf, mat4_mul(mat4_translate(es * 0.46f * ear_spread, 0.30f, -0.04f),
-                           mat4_mul(mat4_rot_xyz(0, 0, rz), mat4_scale(ear_size, ear_size, ear_size))));
-        Mat4 eo = mat4_mul(em, mat4_scale(1.0f, 1.0f, 0.5f));
-        build_ear_outer(coat->ear);
-        draw_mesh(&eo, CULL_NONE, 0.0f, NULL, 0);
-        build_ear_inner(coat->inner);
-        draw_mesh(&em, CULL_NONE, 0.3f, NULL, 0);
+    if (!hide_ears) {
+        for (int ei = 0; ei < 2; ++ei) {
+            float es = ei ? 1.0f : -1.0f;
+            float rz = es < 0 ? (0.24f + happy_ear + ear_tw + ear_breath) : (-0.24f - happy_ear - ear_tw * 0.5f - ear_breath);
+            Mat4 em = mat4_mul(head_xf, mat4_mul(mat4_translate(es * 0.46f * ear_spread, 0.30f, -0.04f),
+                               mat4_mul(mat4_rot_xyz(0, 0, rz), mat4_scale(ear_size, ear_size, ear_size))));
+            Mat4 eo = mat4_mul(em, mat4_scale(1.0f, 1.0f, 0.5f));
+            build_ear_outer(coat->ear);
+            draw_mesh(&eo, CULL_NONE, 0.0f, NULL, 0);
+            build_ear_inner(coat->inner);
+            draw_mesh(&em, CULL_NONE, 0.3f, NULL, 0);
+        }
     }
 
-    if (coat->pattern & PAT_TABBY) {
+    if (!hide_ears && (coat->pattern & PAT_TABBY)) {
         static const float fx[3] = { -0.2f, 0.0f, 0.2f };
         for (int i = 0; i < 3; ++i) {
             float cy = clampf(eye_y + 0.3f, 0.34f, 0.5f) - fabsf(fx[i]) * 0.25f;
@@ -2314,8 +2912,10 @@ void miso_render_scene(uint32_t *destination, int width, int height, const MisoS
         }
     }
 
-    /* Wearable glasses & privacy shades */
+    /* Wearable glasses, privacy shades, red nose & festive headwear */
     draw_eyewear(&head_xf, s, eye_y, eye_spread);
+    draw_reindeer_nose(&head_xf, s->opts.reindeer_nose);
+    draw_headwear(&head_xf, s->opts.hat_style);
 
     /* 6. Banded 2x2 SSAA rasterization & resolve down to premultiplied BGRA output */
     for (int oy0 = 0; oy0 < height; oy0 += BAND_OUT_H) {

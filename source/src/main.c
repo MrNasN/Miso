@@ -25,6 +25,7 @@ static const WCHAR STARTUP_VALUE[] = L"MisoDesktop";
 #define SETTINGS_MAGIC_V3 0x4D495333u
 #define SETTINGS_MAGIC_V4 0x4D495334u
 #define SETTINGS_MAGIC_V5 0x4D495335u
+#define SETTINGS_MAGIC_V6 0x4D495336u
 
 enum {
     TIMER_ID = 1,
@@ -58,7 +59,15 @@ enum {
     CMD_EYE_BASE = 80,
     CMD_COAT_BASE = 110,
     CMD_GSTYLE_BASE = 160,
-    CMD_GCOL_BASE = 190
+    CMD_GCOL_BASE = 190,
+    CMD_OUTFIT_NONE = 220,
+    CMD_OUTFIT_SANTA,
+    CMD_OUTFIT_ELF,
+    CMD_OUTFIT_REINDEER,
+    CMD_OUTFIT_FROSTY,
+    CMD_TOGGLE_REINDEER_NOSE = 230,
+    CMD_HAT_BASE = 240,
+    CMD_SCARF_BASE = 260
 };
 
 static const uint64_t SLEEP_DURATIONS[5] = { 20000, 60000, 120000, 300000, 0 };
@@ -152,6 +161,33 @@ typedef struct {
     int32_t show_sayings;
     int32_t glasses_style;
     int32_t glasses_color;
+} SettingsV5;
+
+typedef struct {
+    uint32_t magic;
+    int32_t x;
+    int32_t y;
+    int32_t size;
+    int32_t coat;
+    int32_t eye_color;
+    int32_t show_keyboard;
+    int32_t show_mouse;
+    int32_t left_mouse;
+    int32_t show_chips;
+    int32_t show_cap_letters;
+    int32_t follow_cursor;
+    int32_t sleep_idx;
+    int32_t sound_enabled;
+    int32_t auto_password;
+    int32_t privacy_style;
+    int32_t show_name;
+    WCHAR cat_name[MISO_NAME_MAX];
+    int32_t show_sayings;
+    int32_t glasses_style;
+    int32_t glasses_color;
+    int32_t hat_style;
+    int32_t scarf_style;
+    int32_t reindeer_nose;
 } Settings;
 
 typedef struct {
@@ -238,6 +274,9 @@ static void apply_options_from_settings(void) {
     o->eye_color = (app.settings.eye_color >= 0 && app.settings.eye_color < EYE_COUNT) ? app.settings.eye_color : EYE_DEFAULT;
     o->glasses_style = (app.settings.glasses_style >= 0 && app.settings.glasses_style < GLASSES_STYLE_COUNT) ? app.settings.glasses_style : GLASSES_NONE;
     o->glasses_color = (app.settings.glasses_color >= 0 && app.settings.glasses_color < GCOL_COUNT) ? app.settings.glasses_color : GCOL_BLACK;
+    o->hat_style = (app.settings.hat_style >= 0 && app.settings.hat_style < HAT_COUNT) ? app.settings.hat_style : HAT_NONE;
+    o->scarf_style = (app.settings.scarf_style >= 0 && app.settings.scarf_style < SCARF_COUNT) ? app.settings.scarf_style : SCARF_NONE;
+    o->reindeer_nose = app.settings.reindeer_nose != 0;
     o->show_keyboard = app.settings.show_keyboard != 0;
     o->show_mouse = app.settings.show_mouse != 0;
     o->left_mouse = app.settings.left_mouse != 0;
@@ -261,7 +300,7 @@ static void apply_options_from_settings(void) {
 
 static void default_settings(void) {
     memset(&app.settings, 0, sizeof(app.settings));
-    app.settings.magic = SETTINGS_MAGIC_V5;
+    app.settings.magic = SETTINGS_MAGIC_V6;
     app.settings.x = INT32_MIN;
     app.settings.y = 0;
     app.settings.size = CMD_SIZE_MEDIUM;
@@ -282,6 +321,9 @@ static void default_settings(void) {
     app.settings.show_sayings = 1;
     app.settings.glasses_style = GLASSES_NONE;
     app.settings.glasses_color = GCOL_BLACK;
+    app.settings.hat_style = HAT_NONE;
+    app.settings.scarf_style = SCARF_NONE;
+    app.settings.reindeer_nose = 0;
 }
 
 static void load_settings(void) {
@@ -315,24 +357,41 @@ static void load_settings(void) {
         const SettingsV3 *v3 = (const SettingsV3 *)&buf;
         if (v3->size >= CMD_SIZE_SMALL && v3->size <= CMD_SIZE_LARGE) {
             memcpy(&app.settings, v3, sizeof(SettingsV3));
-            app.settings.magic = SETTINGS_MAGIC_V5;
+            app.settings.magic = SETTINGS_MAGIC_V6;
             app.settings.cat_name[MISO_NAME_MAX - 1] = 0;
             if (!app.settings.cat_name[0]) wcscpy(app.settings.cat_name, L"Miso");
             app.settings.show_sayings = 1;
             app.settings.glasses_style = GLASSES_NONE;
             app.settings.glasses_color = GCOL_BLACK;
+            app.settings.hat_style = HAT_NONE;
+            app.settings.scarf_style = SCARF_NONE;
+            app.settings.reindeer_nose = 0;
         }
     } else if (status == ERROR_SUCCESS && size == sizeof(SettingsV4) && buf.magic == SETTINGS_MAGIC_V4) {
         const SettingsV4 *v4 = (const SettingsV4 *)&buf;
         if (v4->size >= CMD_SIZE_SMALL && v4->size <= CMD_SIZE_LARGE) {
             memcpy(&app.settings, v4, sizeof(SettingsV4));
-            app.settings.magic = SETTINGS_MAGIC_V5;
+            app.settings.magic = SETTINGS_MAGIC_V6;
             app.settings.cat_name[MISO_NAME_MAX - 1] = 0;
             if (!app.settings.cat_name[0]) wcscpy(app.settings.cat_name, L"Miso");
             app.settings.glasses_style = GLASSES_NONE;
             app.settings.glasses_color = GCOL_BLACK;
+            app.settings.hat_style = HAT_NONE;
+            app.settings.scarf_style = SCARF_NONE;
+            app.settings.reindeer_nose = 0;
         }
-    } else if (status == ERROR_SUCCESS && size == sizeof(Settings) && buf.magic == SETTINGS_MAGIC_V5) {
+    } else if (status == ERROR_SUCCESS && size == sizeof(SettingsV5) && buf.magic == SETTINGS_MAGIC_V5) {
+        const SettingsV5 *v5 = (const SettingsV5 *)&buf;
+        if (v5->size >= CMD_SIZE_SMALL && v5->size <= CMD_SIZE_LARGE) {
+            memcpy(&app.settings, v5, sizeof(SettingsV5));
+            app.settings.magic = SETTINGS_MAGIC_V6;
+            app.settings.cat_name[MISO_NAME_MAX - 1] = 0;
+            if (!app.settings.cat_name[0]) wcscpy(app.settings.cat_name, L"Miso");
+            app.settings.hat_style = HAT_NONE;
+            app.settings.scarf_style = SCARF_NONE;
+            app.settings.reindeer_nose = 0;
+        }
+    } else if (status == ERROR_SUCCESS && size == sizeof(Settings) && buf.magic == SETTINGS_MAGIC_V6) {
         if (buf.size >= CMD_SIZE_SMALL && buf.size <= CMD_SIZE_LARGE) {
             app.settings = buf;
             app.settings.cat_name[MISO_NAME_MAX - 1] = 0;
@@ -345,7 +404,7 @@ static void load_settings(void) {
 static void save_settings(HWND window) {
     RECT rect;
     if (GetWindowRect(window, &rect)) {
-        app.settings.magic = SETTINGS_MAGIC_V5;
+        app.settings.magic = SETTINGS_MAGIC_V6;
         app.settings.x = rect.left;
         app.settings.y = rect.top;
         RegSetKeyValueW(HKEY_CURRENT_USER, SETTINGS_KEY, SETTINGS_VALUE, REG_BINARY, &app.settings, sizeof(app.settings));
@@ -1243,7 +1302,7 @@ typedef struct {
 } OwnerMenuItem;
 
 static struct {
-    OwnerMenuItem items[80];
+    OwnerMenuItem items[104];
     int count;
     HFONT font;
     int dpi;
@@ -1596,15 +1655,21 @@ static void open_menu(HWND window) {
     HMENU eyes = CreatePopupMenu();
     HMENU glasses = CreatePopupMenu();
     HMENU gcolors = CreatePopupMenu();
+    HMENU outfits = CreatePopupMenu();
+    HMENU hats = CreatePopupMenu();
+    HMENU scarves = CreatePopupMenu();
     HMENU privacy = CreatePopupMenu();
     HMENU sizes = CreatePopupMenu();
     HMENU sleeps = CreatePopupMenu();
-    if (!menu || !coats || !eyes || !glasses || !gcolors || !privacy || !sizes || !sleeps) {
+    if (!menu || !coats || !eyes || !glasses || !gcolors || !outfits || !hats || !scarves || !privacy || !sizes || !sleeps) {
         if (menu) DestroyMenu(menu);
         if (coats) DestroyMenu(coats);
         if (eyes) DestroyMenu(eyes);
         if (glasses) DestroyMenu(glasses);
         if (gcolors) DestroyMenu(gcolors);
+        if (outfits) DestroyMenu(outfits);
+        if (hats) DestroyMenu(hats);
+        if (scarves) DestroyMenu(scarves);
         if (privacy) DestroyMenu(privacy);
         if (sizes) DestroyMenu(sizes);
         if (sleeps) DestroyMenu(sleeps);
@@ -1653,6 +1718,41 @@ static void open_menu(HWND window) {
     }
     if (!AppendMenuW(glasses, MF_POPUP, (uintptr_t)gcolors, L"Glasses color")) DestroyMenu(gcolors);
     if (!AppendMenuW(menu, MF_POPUP, (uintptr_t)glasses, L"Glasses")) DestroyMenu(glasses);
+
+    int outfit_none = (app.settings.hat_style == HAT_NONE && app.settings.scarf_style == SCARF_NONE && !app.settings.reindeer_nose);
+    int outfit_santa = (app.settings.hat_style == HAT_SANTA && app.settings.scarf_style == SCARF_SANTA && !app.settings.reindeer_nose);
+    int outfit_elf = (app.settings.hat_style == HAT_ELF && app.settings.scarf_style == SCARF_ELF && !app.settings.reindeer_nose);
+    int outfit_reindeer = (app.settings.hat_style == HAT_REINDEER && app.settings.scarf_style == SCARF_REINDEER && app.settings.reindeer_nose);
+    int outfit_frosty = (app.settings.hat_style == HAT_BEANIE && app.settings.scarf_style == SCARF_FROSTY && !app.settings.reindeer_nose);
+
+    AppendMenuW(outfits, MF_STRING | (outfit_none ? MF_CHECKED : 0), CMD_OUTFIT_NONE, L"None (No outfit)");
+    AppendMenuW(outfits, MF_STRING | (outfit_santa ? MF_CHECKED : 0), CMD_OUTFIT_SANTA, L"Classic Santa");
+    AppendMenuW(outfits, MF_STRING | (outfit_elf ? MF_CHECKED : 0), CMD_OUTFIT_ELF, L"Christmas Elf");
+    AppendMenuW(outfits, MF_STRING | (outfit_reindeer ? MF_CHECKED : 0), CMD_OUTFIT_REINDEER, L"Cute Reindeer");
+    AppendMenuW(outfits, MF_STRING | (outfit_frosty ? MF_CHECKED : 0), CMD_OUTFIT_FROSTY, L"Frosty Winter");
+    AppendMenuW(outfits, MF_SEPARATOR, 0, NULL);
+
+    for (int i = 0; i < HAT_COUNT; ++i) {
+        if (i == 1) AppendMenuW(hats, MF_SEPARATOR, 0, NULL);
+        uint32_t c1, c2, c3; int kind;
+        miso_hat_swatch(i, &c1, &c2, &c3, &kind);
+        add_owner_item(hats, (UINT)(CMD_HAT_BASE + i), app.settings.hat_style == i,
+                       OMENU_SWATCH, miso_hat_name(i), kind, c1, c2, c3);
+    }
+    if (!AppendMenuW(outfits, MF_POPUP, (uintptr_t)hats, L"Hat (Mix & Match)")) DestroyMenu(hats);
+
+    for (int i = 0; i < SCARF_COUNT; ++i) {
+        if (i == 1) AppendMenuW(scarves, MF_SEPARATOR, 0, NULL);
+        uint32_t c1, c2, c3; int kind;
+        miso_scarf_swatch(i, &c1, &c2, &c3, &kind);
+        add_owner_item(scarves, (UINT)(CMD_SCARF_BASE + i), app.settings.scarf_style == i,
+                       OMENU_SWATCH, miso_scarf_name(i), kind, c1, c2, c3);
+    }
+    if (!AppendMenuW(outfits, MF_POPUP, (uintptr_t)scarves, L"Scarf (Mix & Match)")) DestroyMenu(scarves);
+
+    AppendMenuW(outfits, MF_SEPARATOR, 0, NULL);
+    AppendMenuW(outfits, MF_STRING | (app.settings.reindeer_nose ? MF_CHECKED : 0), CMD_TOGGLE_REINDEER_NOSE, L"Red reindeer nose");
+    if (!AppendMenuW(menu, MF_POPUP, (uintptr_t)outfits, L"Festive outfits")) DestroyMenu(outfits);
 
     AppendMenuW(privacy, MF_STRING | (app.settings.auto_password ? MF_CHECKED : 0), CMD_TOGGLE_AUTO_PW, L"Auto-detect password fields");
     AppendMenuW(privacy, MF_STRING | (app.state.opts.manual_privacy ? MF_CHECKED : 0), CMD_TOGGLE_MANUAL_PW, L"Privacy mode now");
@@ -1761,6 +1861,56 @@ static void open_menu(HWND window) {
     } else if (selected >= CMD_GCOL_BASE && selected < CMD_GCOL_BASE + GCOL_COUNT) {
         app.settings.glasses_color = (int)(selected - CMD_GCOL_BASE);
         if (app.settings.glasses_style == GLASSES_NONE) app.settings.glasses_style = GLASSES_RECT;
+        apply_options_from_settings();
+        draw_frame(window);
+        save_settings(window);
+    } else if (selected == CMD_OUTFIT_NONE) {
+        app.settings.hat_style = HAT_NONE;
+        app.settings.scarf_style = SCARF_NONE;
+        app.settings.reindeer_nose = 0;
+        apply_options_from_settings();
+        draw_frame(window);
+        save_settings(window);
+    } else if (selected == CMD_OUTFIT_SANTA) {
+        app.settings.hat_style = HAT_SANTA;
+        app.settings.scarf_style = SCARF_SANTA;
+        app.settings.reindeer_nose = 0;
+        apply_options_from_settings();
+        draw_frame(window);
+        save_settings(window);
+    } else if (selected == CMD_OUTFIT_ELF) {
+        app.settings.hat_style = HAT_ELF;
+        app.settings.scarf_style = SCARF_ELF;
+        app.settings.reindeer_nose = 0;
+        apply_options_from_settings();
+        draw_frame(window);
+        save_settings(window);
+    } else if (selected == CMD_OUTFIT_REINDEER) {
+        app.settings.hat_style = HAT_REINDEER;
+        app.settings.scarf_style = SCARF_REINDEER;
+        app.settings.reindeer_nose = 1;
+        apply_options_from_settings();
+        draw_frame(window);
+        save_settings(window);
+    } else if (selected == CMD_OUTFIT_FROSTY) {
+        app.settings.hat_style = HAT_BEANIE;
+        app.settings.scarf_style = SCARF_FROSTY;
+        app.settings.reindeer_nose = 0;
+        apply_options_from_settings();
+        draw_frame(window);
+        save_settings(window);
+    } else if (selected == CMD_TOGGLE_REINDEER_NOSE) {
+        app.settings.reindeer_nose = !app.settings.reindeer_nose;
+        apply_options_from_settings();
+        draw_frame(window);
+        save_settings(window);
+    } else if (selected >= CMD_HAT_BASE && selected < CMD_HAT_BASE + HAT_COUNT) {
+        app.settings.hat_style = (int)(selected - CMD_HAT_BASE);
+        apply_options_from_settings();
+        draw_frame(window);
+        save_settings(window);
+    } else if (selected >= CMD_SCARF_BASE && selected < CMD_SCARF_BASE + SCARF_COUNT) {
+        app.settings.scarf_style = (int)(selected - CMD_SCARF_BASE);
         apply_options_from_settings();
         draw_frame(window);
         save_settings(window);

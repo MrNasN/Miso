@@ -107,11 +107,32 @@ enum {
     GCOL_COUNT
 };
 
+enum {
+    HAT_NONE = 0,
+    HAT_SANTA,
+    HAT_ELF,
+    HAT_REINDEER,
+    HAT_BEANIE,
+    HAT_COUNT
+};
+
+enum {
+    SCARF_NONE = 0,
+    SCARF_SANTA,
+    SCARF_ELF,
+    SCARF_REINDEER,
+    SCARF_FROSTY,
+    SCARF_COUNT
+};
+
 typedef struct {
     int coat;
     int eye_color;
     int glasses_style;
     int glasses_color;
+    int hat_style;
+    int scarf_style;
+    int reindeer_nose;
     int show_keyboard;
     int show_mouse;
     int left_mouse;
@@ -261,9 +282,13 @@ const wchar_t *miso_coat_name(int coat);
 const wchar_t *miso_eye_name(int eye_color);
 const wchar_t *miso_glasses_style_name(int style);
 const wchar_t *miso_glasses_color_name(int color);
+const wchar_t *miso_hat_name(int style);
+const wchar_t *miso_scarf_name(int style);
 void miso_coat_swatch(int coat, uint32_t *c1, uint32_t *c2, uint32_t *c3, int *kind);
 void miso_eye_swatch(int eye_color, int active_coat, uint32_t *left, uint32_t *right);
 void miso_glasses_swatch(int glasses_color, uint32_t *c1, uint32_t *c2);
+void miso_hat_swatch(int style, uint32_t *c1, uint32_t *c2, uint32_t *c3, int *kind);
+void miso_scarf_swatch(int style, uint32_t *c1, uint32_t *c2, uint32_t *c3, int *kind);
 void miso_default_options(MisoOptions *opts);
 
 void miso_reset(MisoState *state, uint64_t now);
